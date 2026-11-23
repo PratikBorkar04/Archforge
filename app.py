@@ -1,9 +1,7 @@
 
 """
-app.py
-
-Main entry point for ArchForge.
-Supports Manual and Description-Based generation.
+ArchForge
+Main entry point for Manual and Description-Based generation.
 """
 
 from pathlib import Path
@@ -14,7 +12,12 @@ from rich.table import Table
 
 from src.recommender import get_template
 from src.generator import create_project
+
 from src.description_mode.description_analyzer import analyze_description
+from src.description_mode.recommender import get_recommendation
+from src.description_mode.generator import (
+    create_project as create_description_project
+)
 
 console = Console()
 
@@ -57,7 +60,9 @@ def handle_shortcut(value):
 # ============================================================
 
 def select_generation_mode():
+
     while True:
+
         console.print("\n[bold cyan]Select Generation Mode[/bold cyan]")
         display_shortcuts()
 
@@ -83,10 +88,11 @@ def select_generation_mode():
 
 
 # ============================================================
-# Manual Mode
+# Manual Mode - Existing Input Flow
 # ============================================================
 
 def get_project_info():
+
     console.print("\n[bold cyan]Manual Mode[/bold cyan]")
     display_shortcuts()
 
@@ -144,6 +150,7 @@ def get_project_info():
 # ============================================================
 
 def get_description_info():
+
     console.print("\n[bold cyan]Description Based Mode[/bold cyan]")
     display_shortcuts()
 
@@ -156,6 +163,14 @@ def get_description_info():
     if not description:
         console.print("[red]Project description cannot be empty.[/red]")
         return get_description_info()
+
+    dataset_path = input(
+        "\nOptional CSV Dataset Path (Press Enter to upload later): "
+    ).strip()
+
+    shortcut = handle_shortcut(dataset_path)
+    if shortcut:
+        return shortcut
 
     location = input(
         "\nProject Location (Press Enter for current directory): "
@@ -170,6 +185,7 @@ def get_description_info():
 
     return {
         "description": description,
+        "dataset_path": dataset_path or None,
         "path": location,
     }
 
@@ -179,6 +195,7 @@ def get_description_info():
 # ============================================================
 
 def print_summary(project):
+
     console.print("\n[bold green]Project Summary[/bold green]")
 
     if "name" in project:
@@ -194,10 +211,11 @@ def print_summary(project):
 
 
 # ============================================================
-# Description Architecture Preview
+# Architecture Preview
 # ============================================================
 
 def display_architecture(architecture):
+
     console.print(
         "\n[bold green]Detected Project Architecture[/bold green]"
     )
@@ -228,10 +246,18 @@ def display_architecture(architecture):
 
     algorithms = architecture.get("algorithms", [])
 
-    algorithm_names = [
-        algorithm.get("name", algorithm.get("id", "Unknown"))
-        for algorithm in algorithms
-    ]
+    algorithm_names = []
+
+    for algorithm in algorithms:
+
+        if isinstance(algorithm, dict):
+            algorithm_names.append(
+                algorithm.get("name")
+                or algorithm.get("id")
+                or "Unknown"
+            )
+        else:
+            algorithm_names.append(str(algorithm))
 
     table.add_row(
         "Algorithms",
@@ -253,9 +279,11 @@ def display_architecture(architecture):
         ", ".join(architecture.get("evaluation_metrics", [])) or "None"
     )
 
+    dataset = architecture.get("dataset", {})
+
     table.add_row(
         "Dataset",
-        str(architecture.get("dataset", {}).get("name") or "Not specified")
+        str(dataset.get("name") or "Not specified")
     )
 
     table.add_row(
@@ -267,10 +295,11 @@ def display_architecture(architecture):
 
 
 # ============================================================
-# Description Analysis
+# Description Analysis and Generation
 # ============================================================
 
 def run_description_analysis(project):
+
     console.print(
         "\n[bold cyan]Analyzing Project Description...[/bold cyan]"
     )
@@ -279,7 +308,9 @@ def run_description_analysis(project):
         result = analyze_description(project["description"])
 
     except (FileNotFoundError, ValueError) as error:
-        console.print(f"\n[bold red]Analyzer Error:[/bold red] {error}")
+        console.print(
+            f"\n[bold red]Analyzer Error:[/bold red] {error}"
+        )
         return
 
     except Exception as error:
@@ -289,6 +320,7 @@ def run_description_analysis(project):
         return
 
     if not result.get("success"):
+
         console.print(
             "\n[bold red]Could not generate a valid architecture.[/bold red]"
         )
@@ -308,6 +340,7 @@ def run_description_analysis(project):
     validation = architecture.get("validation", {})
 
     if not validation.get("is_valid", False):
+
         console.print(
             "\n[bold red]Architecture validation failed.[/bold red]"
         )
@@ -321,14 +354,79 @@ def run_description_analysis(project):
         "\n[bold green]Description analysis completed successfully![/bold green]"
     )
 
+    # --------------------------------------------------------
+    # Get algorithm recommendations
+    # --------------------------------------------------------
+
+    try:
+        recommendation = get_recommendation(architecture)
+
+    except Exception as error:
+        console.print(
+            f"\n[bold red]Recommendation Error:[/bold red] {error}"
+        )
+        return
+
+    if not recommendation.get("success"):
+
+        console.print(
+            "\n[bold red]Could not generate algorithm recommendations.[/bold red]"
+        )
+
+        for error in recommendation.get("errors", []):
+            console.print(f"[red]- {error}[/red]")
+
+        return
+
+    # Pass the optional dataset path to the description generator.
+    recommendation["dataset_path"] = project.get("dataset_path")
+
+    project_info = {
+        "name": (
+            architecture.get("project_name")
+            or recommendation.get("project_name")
+            or "Generated_Project"
+        ),
+        "path": project["path"],
+    }
+
     console.print(
-        "\n[yellow]Architecture is ready for generator integration.[/yellow]"
+        "\n[bold green]Architecture and recommendations are ready.[/bold green]"
     )
 
-    # The architecture must be adapted to the existing
-    # generator's expected input format before calling
-    # create_project(). We will connect that after verifying
-    # generator.py to avoid breaking Manual Mode.
+    console.print(
+        f"[cyan]Project Name:[/cyan] {project_info['name']}"
+    )
+
+    console.print(
+        f"[cyan]Algorithms:[/cyan] "
+        f"{', '.join(str(a) for a in recommendation.get('algorithms', []))}"
+    )
+
+    confirmation = input(
+        "\nCreate this project? (y/n): "
+    ).strip().lower()
+
+    if confirmation not in ("y", "yes"):
+
+        console.print(
+            "\n[yellow]Project generation cancelled.[/yellow]"
+        )
+        return
+
+    created = create_description_project(
+        project_info,
+        recommendation
+    )
+
+    if created:
+        console.print(
+            "\n[bold green]Your project folder is ready.[/bold green]"
+        )
+        console.print(
+            "[dim]Open that folder and run 'python app.py' "
+            "when you want to start its Streamlit interface.[/dim]"
+        )
 
 
 # ============================================================
@@ -336,24 +434,19 @@ def run_description_analysis(project):
 # ============================================================
 
 def main():
+
     while True:
+
         display_banner()
 
         generation_mode = select_generation_mode()
 
-        # ----------------------------------------------------
-        # Quit
-        # ----------------------------------------------------
-
         if generation_mode == "quit":
+
             console.print(
                 "\n[dim]ArchForge closed successfully.[/dim]"
             )
             break
-
-        # ----------------------------------------------------
-        # Home
-        # ----------------------------------------------------
 
         if generation_mode == "home":
             continue
@@ -367,6 +460,7 @@ def main():
             project = get_project_info()
 
             if isinstance(project, str):
+
                 if project == "quit":
                     console.print(
                         "\n[dim]ArchForge closed successfully.[/dim]"
@@ -398,6 +492,7 @@ def main():
             project = get_description_info()
 
             if isinstance(project, str):
+
                 if project == "quit":
                     console.print(
                         "\n[dim]ArchForge closed successfully.[/dim]"
