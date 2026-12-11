@@ -1,1471 +1,641 @@
 
+"""Description-based project analyzer for ArchForge.
+
+The knowledge YAML files remain the source of truth for available domains,
+tasks, aliases, algorithms, preprocessing operations and representations.
+This module ranks task candidates from the user's description and returns a
+clarification payload when the evidence is insufficient or ambiguous.
+
+The percentage scores are relative heuristic scores, not calibrated
+probabilities. The analyzer does not choose or recommend final algorithms.
+"""
+
+from __future__ import annotations
+
 import re
 from pathlib import Path
+from typing import Any
 
 import yaml
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 
 
 class DescriptionAnalyzer:
+    SUPPORTED_DOMAINS = ("ml", "nlp")
+
+    INTERFACE_ALIASES = {
+        "streamlit": ("streamlit",),
+        "fastapi": ("fastapi", "fast api"),
+        "flask": ("flask",),
+        "none": (
+            "no interface", "without interface", "without a website",
+            "cli only", "command line only",
+        ),
+    }
+
+    SPELLING_CORRECTIONS = {
+        "predicition": "prediction",
+        "prediciton": "prediction",
+        "predicit": "predict",
+        "classifer": "classifier",
+        "classificaton": "classification",
+        "regresion": "regression",
+        "regresssion": "regression",
+        "summarisation": "summarization",
+        "summarise": "summarize",
+        "tokenisation": "tokenization",
+        "categorisation": "categorization",
+    }
+
+    # Dataset names are treated as weak hints, not as a closed supported list.
+    # Unknown names are still extracted and handled using the description or
+    # uploaded dataset's own schema in DatasetAnalyzer.
+    DATASET_DOMAIN_HINTS = {
+        "imdb": ("nlp", "sentiment_analysis"),
+        "amazon reviews": ("nlp", "sentiment_analysis"),
+        "yelp reviews": ("nlp", "sentiment_analysis"),
+        "20 newsgroups": ("nlp", "text_classification"),
+        "ag news": ("nlp", "text_classification"),
+        "iris": ("ml", "classification"),
+        "titanic": ("ml", "classification"),
+        "wine quality": ("ml", "classification"),
+        "house prices": ("ml", "regression"),
+        "boston housing": ("ml", "regression"),
+        "california housing": ("ml", "regression"),
+    }
+
+    # Phrases with clear task semantics. Generic "predict" is deliberately
+    # absent: prediction alone does not distinguish classification/regression.
+    TASK_CUES = {
+        "classification": (
+            "classification", "classify", "classifier", "categorize",
+            "categorise", "predict the class", "predict a class",
+            "predict the category", "predict a category", "species",
+            "class label", "target class", "discrete label",
+        ),
+        "regression": (
+            "regression", "regressor", "continuous value", "numerical value",
+            "predict price", "price prediction", "house price", "estimate price",
+            "predict sales", "sales prediction", "forecast demand",
+            "demand forecasting", "predict a score", "predict rating",
+        ),
+        "clustering": (
+            "clustering", "cluster", "group similar", "customer segmentation",
+            "segment customers", "discover groups", "without labels",
+            "unlabelled data", "unsupervised grouping",
+        ),
+        "anomaly_detection": (
+            "anomaly detection", "outlier detection", "detect anomalies",
+            "identify anomalies", "find outliers", "unusual transactions",
+            "fraud outlier detection",
+        ),
+        "text_classification": (
+            "text classification", "document classification", "classify text",
+            "classify documents", "spam classifier", "news classifier",
+            "topic classification",
+        ),
+        "sentiment_analysis": (
+            "sentiment analysis", "sentiment classification", "sentiment detection",
+            "opinion mining", "review sentiment", "customer sentiment",
+            "positive or negative", "positive negative classification",
+            "emotion classification", "polarity detection",
+        ),
+        "text_regression": (
+            "text regression", "predict score from text", "predict rating from text",
+            "review score prediction", "continuous value from text",
+        ),
+        "text_clustering": (
+            "text clustering", "document clustering", "cluster documents",
+            "group similar documents", "group similar texts",
+        ),
+        "named_entity_recognition": (
+            "named entity recognition", "entity extraction", "extract entities",
+            "identify named entities", "ner",
+        ),
+        "keyword_extraction": (
+            "keyword extraction", "extract keywords", "identify keywords",
+            "key phrase extraction", "phrase extraction",
+        ),
+        "text_summarization": (
+            "text summarization", "document summarization", "summarize text",
+            "summarize documents", "generate summary", "automatic summarization",
+        ),
+    }
+
+    DOMAIN_CUES = {
+        "nlp": (
+            "nlp", "natural language processing", "text data", "text dataset",
+            "text classification", "sentiment", "reviews", "documents",
+            "news articles", "emails", "tweets", "messages", "corpus",
+            "tokenization", "embeddings", "tfidf", "word2vec", "bert",
+        ),
+        "ml": (
+            "ml", "machine learning", "tabular data", "structured data", "csv dataset",
+            "numerical features", "customer data", "sales data", "financial data",
+            "sensor data", "transaction data", "time series", "house price",
+            "iris dataset", "titanic dataset",
+        ),
+    }
 
     def __init__(self):
-
-        # description_analyzer.py is inside src/description_mode/
-        # Knowledge files remain inside src/knowledge/
-
         self.base_dir = Path(__file__).resolve().parent.parent
         self.knowledge_dir = self.base_dir / "knowledge"
-
         self.common = self._load_yaml("common.yaml")
         self.ml = self._load_yaml("ml.yaml")
         self.nlp = self._load_yaml("nlp.yaml")
+        self.knowledge = {"ml": self.ml, "nlp": self.nlp}
 
-        self.knowledge = {
-            "ml": self.ml,
-            "nlp": self.nlp
-        }
-
-        # Additional algorithm aliases.
-        # YAML aliases are still used as the primary source.
-
-        self.algorithm_aliases = {
-
-            "ml": {
-
-                "logistic_regression": [
-                    "logistic",
-                    "logistic regression",
-                    "logit"
-                ],
-
-                "linear_regression": [
-                    "linear regression",
-                    "linear regressor",
-                    "ols",
-                    "ordinary least squares"
-                ],
-
-                "support_vector_machine": [
-                    "svm",
-                    "svc",
-                    "support vector machine",
-                    "support vector classifier"
-                ],
-
-                "support_vector_regression": [
-                    "svr",
-                    "support vector regression"
-                ],
-
-                "random_forest": [
-                    "random forest",
-                    "rf"
-                ],
-
-                "decision_tree": [
-                    "decision tree",
-                    "dt"
-                ],
-
-                "gradient_boosting": [
-                    "gradient boosting",
-                    "gbm"
-                ],
-
-                "xgboost": [
-                    "xgboost",
-                    "xg boost"
-                ],
-
-                "knn": [
-                    "knn",
-                    "k nearest neighbors",
-                    "k nearest neighbours"
-                ],
-
-                "naive_bayes": [
-                    "naive bayes",
-                    "nb"
-                ]
-            },
-
-            "nlp": {
-
-                "logistic_regression": [
-                    "logistic",
-                    "logistic regression",
-                    "logit"
-                ],
-
-                "linear_svc": [
-                    "svc",
-                    "svm",
-                    "linear svc",
-                    "linear svm",
-                    "linear support vector classifier"
-                ],
-
-                "multinomial_naive_bayes": [
-                    "naive bayes",
-                    "multinomial naive bayes",
-                    "mnb"
-                ],
-
-                "random_forest": [
-                    "random forest",
-                    "rf"
-                ]
-            }
-        }
-
-        self.spelling_corrections = {
-            "predicition": "prediction",
-            "prediciton": "prediction",
-            "predicit": "predict",
-            "classifer": "classifier",
-            "classificaton": "classification",
-            "regresion": "regression",
-            "regresssion": "regression"
-        }
-
-    # --------------------------------------------------
-    # LOAD KNOWLEDGE BASE
-    # --------------------------------------------------
-
-    def _load_yaml(self, filename):
-
+    # ------------------------------------------------------------------
+    # Knowledge and text helpers
+    # ------------------------------------------------------------------
+    def _load_yaml(self, filename: str) -> dict:
         path = self.knowledge_dir / filename
-
-        if not path.exists():
-
-            raise FileNotFoundError(
-                f"Knowledge file not found: {path}"
-            )
-
-        with open(path, "r", encoding="utf-8") as file:
-
-            data = yaml.safe_load(file)
-
+        if not path.is_file():
+            raise FileNotFoundError(f"Knowledge file not found: {path}")
+        with path.open("r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
         if not isinstance(data, dict):
-
-            raise ValueError(
-                f"Invalid or empty knowledge file: {filename}"
-            )
-
+            raise ValueError(f"Knowledge file must contain a YAML mapping: {filename}")
         return data
 
-    # --------------------------------------------------
-    # TEXT PROCESSING
-    # --------------------------------------------------
-
-    def normalize(self, text):
-
-        text = str(text).lower()
-
-        for wrong, correct in self.spelling_corrections.items():
-
-            text = re.sub(
-                rf"\b{re.escape(wrong)}\b",
-                correct,
-                text
-            )
-
-        text = re.sub(
-            r"[^a-z0-9\s]",
-            " ",
-            text
-        )
-
-        return re.sub(
-            r"\s+",
-            " ",
-            text
-        ).strip()
+    @classmethod
+    def normalize(cls, value: Any) -> str:
+        text = str(value or "").lower().replace("&", " and ")
+        for wrong, correct in cls.SPELLING_CORRECTIONS.items():
+            text = re.sub(rf"\b{re.escape(wrong)}\b", correct, text)
+        text = re.sub(r"[^a-z0-9_+.#\s-]", " ", text)
+        return re.sub(r"\s+", " ", text).strip()
 
     @staticmethod
-    def contains_phrase(text, phrase):
-
+    def contains_phrase(text: str, phrase: Any) -> bool:
+        phrase = str(phrase or "").strip().lower()
         if not phrase:
             return False
-
-        pattern = (
-            r"\b"
-            + re.escape(phrase.lower())
-            + r"\b"
-        )
-
-        return re.search(
-            pattern,
-            text.lower()
-        ) is not None
-
-    def contains_any(self, text, phrases):
-
-        return any(
-            self.contains_phrase(text, phrase)
-            for phrase in phrases
-        )
-
-    # --------------------------------------------------
-    # PROJECT NAME
-    # --------------------------------------------------
-
-    def extract_project_name(self, description):
-
-        text = self.normalize(description)
-
-        # Remove introductory phrases.
-
-        text = re.sub(
-            r"^(build|create|develop|make|design|implement)\s+",
-            "",
-            text
-        )
-
-        text = re.sub(
-            r"^(an|a|the)\s+",
-            "",
-            text
-        )
-
-        # Remove implementation details.
-
-        stop_phrases = [
-            " using ",
-            " with ",
-            " that ",
-            " where ",
-            " which ",
-            " requiring ",
-            " require ",
-            " and require ",
-            " and include ",
-            " and build ",
-            " only ",
-            " streamlit ",
-            " flask ",
-            " fastapi ",
-            " using only "
-        ]
-
-        cut_positions = []
-
-        for phrase in stop_phrases:
-
-            position = text.find(phrase)
-
-            if position >= 0:
-                cut_positions.append(position)
-
-        if cut_positions:
-            text = text[:min(cut_positions)]
-
-        # Remove generic words.
-
-        text = re.sub(
-            r"\b(system|application|website|web app|model|project)\b",
-            "",
-            text
-        )
-
-        text = re.sub(
-            r"\s+",
-            " ",
-            text
-        ).strip()
-
-        if not text:
-            return "Generated_ML_Project"
-
-        words = text.split()
-
-        name = "_".join(
-            word.capitalize()
-            for word in words[:6]
-        )
-
-        return name[:60].strip("_")
-
-    # --------------------------------------------------
-    # DOMAIN DETECTION
-    # --------------------------------------------------
-
-    def detect_domain(self, description):
-
-        text = self.normalize(description)
-
-        # Explicit NLP indicators.
-
-        nlp_terms = [
-
-            "natural language processing",
-            "nlp",
-
-            "text data",
-            "text classification",
-            "text classifier",
-            "text regression",
-            "text prediction",
-            "text clustering",
-
-            "sentiment analysis",
-            "sentiment classification",
-            "sentiment prediction",
-
-            "document classification",
-            "document classifier",
-            "document clustering",
-
-            "named entity recognition",
-            "entity extraction",
-            "ner",
-
-            "keyword extraction",
-            "text summarization",
-            "text generation",
-
-            "language model",
-            "word embeddings",
-            "sentence embeddings",
-
-            "customer reviews",
-            "product reviews",
-            "movie reviews",
-            "user reviews",
-
-            "imdb",
-            "news articles",
-            "news classification",
-            "spam emails",
-            "email classification",
-
-            "text messages",
-            "tweets",
-            "social media posts"
-        ]
-
-        if self.contains_any(text, nlp_terms):
-            return "nlp"
-
-        # ML indicators.
-
-        ml_terms = [
-
-            "tabular data",
-            "structured data",
-            "numerical features",
-            "customer dataset",
-            "sales data",
-            "financial data",
-            "sensor data",
-            "medical records",
-            "patient data",
-            "transaction data",
-            "time series data",
-            "numerical prediction"
-        ]
-
-        if self.contains_any(text, ml_terms):
-            return "ml"
-
-        # Default domain.
-
-        return "ml"
-
-    # --------------------------------------------------
-    # TASK DETECTION
-    # --------------------------------------------------
-
-    def match_task(self, description, domain):
-
-        data = self.knowledge[domain]
-
-        tasks = data.get("tasks", {})
-
-        text = self.normalize(description)
-
-        matches = []
-
-        # 1. Match YAML aliases.
-
-        for task_id, info in tasks.items():
-
-            aliases = info.get("aliases", [])
-
-            score = 0
-            matched_terms = []
-
-            for alias in aliases:
-
-                alias = self.normalize(str(alias))
-
-                if alias and self.contains_phrase(text, alias):
-
-                    score += len(alias.split()) + 1
-
-                    matched_terms.append(alias)
-
-            if score:
-
-                matches.append({
-
-                    "task": task_id,
-                    "score": score,
-                    "matched_terms": matched_terms
-
-                })
-
-        if matches:
-
-            return max(
-                matches,
-                key=lambda item: item["score"]
-            )
-
-        # 2. Generic task detection.
-
-        if domain == "nlp":
-
-            task = self.detect_nlp_task(text, tasks)
-
-        else:
-
-            task = self.detect_ml_task(text, tasks)
-
-        if task:
-            return task
-
-        # 3. TF-IDF fallback.
-
-        documents = []
-
-        task_ids = list(tasks.keys())
-
-        for task_id in task_ids:
-
-            info = tasks[task_id]
-
-            document = " ".join([
-
-                task_id.replace("_", " "),
-
-                str(info.get("description", "")),
-
-                " ".join(
-                    str(alias)
-                    for alias in info.get("aliases", [])
-                )
-
-            ])
-
-            documents.append(document)
-
-        try:
-
-            vectorizer = TfidfVectorizer(
-                ngram_range=(1, 2)
-            )
-
-            vectors = vectorizer.fit_transform(
-                [text] + documents
-            )
-
-            similarities = cosine_similarity(
-                vectors[0:1],
-                vectors[1:]
-            )[0]
-
-            index = similarities.argmax()
-
-            if similarities[index] >= 0.15:
-
-                return {
-
-                    "task": task_ids[index],
-
-                    "score": float(similarities[index]),
-
-                    "matched_terms": []
-
-                }
-
-        except ValueError:
-            pass
-
-        return None
-
-    # --------------------------------------------------
-    # GENERIC ML TASK DETECTION
-    # --------------------------------------------------
-
-    def detect_ml_task(self, text, tasks):
-
-        # Classification indicators.
-
-        classification_terms = [
-
-            "classification",
-            "classifier",
-            "classify",
-            "categorize",
-            "categorise",
-            "categorization",
-            "categorisation",
-            "predict category",
-            "predict a category",
-            "predict class",
-            "predict a class",
-            "identify category",
-            "identify class",
-            "binary classification",
-            "multiclass classification",
-            "multi class classification",
-            "label prediction",
-            "spam detection",
-            "fraud detection",
-            "disease detection",
-            "disease diagnosis",
-            "churn prediction"
-
-        ]
-
-        # Regression indicators.
-
-        regression_terms = [
-
-            "regression",
-            "regressor",
-            "regression model",
-            "regression analysis",
-            "predict a value",
-            "predict value",
-            "predict numerical",
-            "predict numeric",
-            "estimate a value",
-            "estimate value",
-            "continuous value",
-            "continuous variable",
-            "numerical prediction",
-            "numeric prediction",
-            "price prediction",
-            "value prediction",
-            "salary prediction",
-            "score prediction",
-            "sales forecasting",
-            "demand forecasting",
-            "forecast a value",
-            "predict quantity",
-            "estimate quantity"
-
-        ]
-
-        # Clustering indicators.
-
-        clustering_terms = [
-
-            "clustering",
-            "cluster data",
-            "cluster records",
-            "cluster customers",
-            "group similar",
-            "group records",
-            "group customers",
-            "discover groups",
-            "find groups",
-            "customer segmentation",
-            "data segmentation",
-            "unsupervised grouping"
-
-        ]
-
-        # Anomaly detection indicators.
-
-        anomaly_terms = [
-
-            "anomaly detection",
-            "detect anomalies",
-            "outlier detection",
-            "detect outliers",
-            "identify anomalies",
-            "identify outliers",
-            "unusual behavior",
-            "unusual behaviour",
-            "fraudulent transactions",
-            "abnormal activity"
-
-        ]
-
-        # Apply task detection.
-
-        if self.contains_any(text, anomaly_terms):
-
-            if "anomaly_detection" in tasks:
-
-                return {
-                    "task": "anomaly_detection",
-                    "score": 1.0,
-                    "matched_terms": ["anomaly detection"]
-                }
-
-        if self.contains_any(text, clustering_terms):
-
-            if "clustering" in tasks:
-
-                return {
-                    "task": "clustering",
-                    "score": 1.0,
-                    "matched_terms": ["clustering"]
-                }
-
-        if self.contains_any(text, classification_terms):
-
-            if "classification" in tasks:
-
-                return {
-                    "task": "classification",
-                    "score": 1.0,
-                    "matched_terms": ["classification"]
-                }
-
-        if self.contains_any(text, regression_terms):
-
-            if "regression" in tasks:
-
-                return {
-                    "task": "regression",
-                    "score": 1.0,
-                    "matched_terms": ["regression"]
-                }
-
-        return None
-
-    # --------------------------------------------------
-    # GENERIC NLP TASK DETECTION
-    # --------------------------------------------------
-
-    def detect_nlp_task(self, text, tasks):
-
-        # Named entity recognition.
-
-        ner_terms = [
-
-            "named entity recognition",
-            "entity extraction",
-            "extract entities",
-            "extract names",
-            "identify named entities",
-            "ner"
-
-        ]
-
-        if self.contains_any(text, ner_terms):
-
-            if "named_entity_recognition" in tasks:
-
-                return {
-                    "task": "named_entity_recognition",
-                    "score": 1.0,
-                    "matched_terms": ["named entity recognition"]
-                }
-
-        # Sentiment analysis.
-
-        sentiment_terms = [
-
-            "sentiment analysis",
-            "sentiment classification",
-            "sentiment prediction",
-            "sentiment detection",
-            "opinion mining",
-            "emotion classification",
-            "emotion detection",
-            "polarity detection",
-            "positive negative classification",
-            "review sentiment"
-
-        ]
-
-        if self.contains_any(text, sentiment_terms):
-
-            if "sentiment_analysis" in tasks:
-
-                return {
-                    "task": "sentiment_analysis",
-                    "score": 1.0,
-                    "matched_terms": ["sentiment analysis"]
-                }
-
-        # Text regression.
-
-        text_regression_terms = [
-
-            "text regression",
-            "text score prediction",
-            "predict score from text",
-            "predict a score from text",
-            "estimate score from text",
-            "rating prediction from text",
-            "predict rating from text",
-            "continuous value from text",
-            "numerical value from text"
-
-        ]
-
-        if self.contains_any(text, text_regression_terms):
-
-            if "text_regression" in tasks:
-
-                return {
-                    "task": "text_regression",
-                    "score": 1.0,
-                    "matched_terms": ["text regression"]
-                }
-
-        # Text clustering.
-
-        text_clustering_terms = [
-
-            "text clustering",
-            "document clustering",
-            "cluster documents",
-            "cluster text",
-            "group similar documents",
-            "group similar texts",
-            "group similar articles",
-            "group similar messages"
-
-        ]
-
-        if self.contains_any(text, text_clustering_terms):
-
-            if "text_clustering" in tasks:
-
-                return {
-                    "task": "text_clustering",
-                    "score": 1.0,
-                    "matched_terms": ["text clustering"]
-                }
-
-        # Keyword extraction.
-
-        keyword_terms = [
-
-            "keyword extraction",
-            "extract keywords",
-            "identify keywords",
-            "important keywords",
-            "key phrases",
-            "phrase extraction"
-
-        ]
-
-        if self.contains_any(text, keyword_terms):
-
-            if "keyword_extraction" in tasks:
-
-                return {
-                    "task": "keyword_extraction",
-                    "score": 1.0,
-                    "matched_terms": ["keyword extraction"]
-                }
-
-        # Text summarization.
-
-        summarization_terms = [
-
-            "text summarization",
-            "document summarization",
-            "summarize text",
-            "summarize documents",
-            "generate summary",
-            "generate summaries",
-            "automatic summarization"
-
-        ]
-
-        if self.contains_any(text, summarization_terms):
-
-            if "text_summarization" in tasks:
-
-                return {
-                    "task": "text_summarization",
-                    "score": 1.0,
-                    "matched_terms": ["text summarization"]
-                }
-
-        # General text classification.
-
-        classification_terms = [
-
-            "text classification",
-            "text classifier",
-            "document classification",
-            "document classifier",
-            "classify text",
-            "classify documents",
-            "classify messages",
-            "classify reviews",
-            "classify articles",
-            "email classification",
-            "email classifier",
-            "spam classifier",
-            "news classifier",
-            "imdb classifier",
-            "classifier",
-            "classification",
-            "categorize text",
-            "categorise text",
-            "categorize documents",
-            "categorise documents"
-
-        ]
-
-        if self.contains_any(text, classification_terms):
-
-            if "text_classification" in tasks:
-
-                return {
-                    "task": "text_classification",
-                    "score": 1.0,
-                    "matched_terms": ["text classification"]
-                }
-
-        return None
-
-    # --------------------------------------------------
-    # ALGORITHM DETECTION
-    # --------------------------------------------------
-
-    def detect_algorithms(self, description, domain):
-
-        data = self.knowledge[domain]
-
-        algorithms = data.get("algorithms", {})
-
-        text = self.normalize(description)
-
-        selected = []
-
-        extra_aliases = self.algorithm_aliases.get(
-            domain,
-            {}
-        )
-
-        for algorithm_id, info in algorithms.items():
-
-            aliases = info.get("aliases", [])
-
-            display_name = info.get(
-                "display_name",
-                algorithm_id
-            )
-
-            names = (
-                list(aliases)
-                + [display_name]
-                + extra_aliases.get(algorithm_id, [])
-            )
-
-            matched = False
-
-            for name in names:
-
-                normalized_name = self.normalize(str(name))
-
-                if normalized_name and self.contains_phrase(
-                    text,
-                    normalized_name
-                ):
-
-                    matched = True
-                    break
-
+        # Permit flexible whitespace while retaining word boundaries.
+        escaped = re.escape(phrase)
+        escaped = re.sub(r"\\\s+", r"\\s+", escaped)
+        return re.search(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", text.lower()) is not None
+
+    @staticmethod
+    def _as_list(value: Any) -> list:
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple, set)):
+            return list(value)
+        return [value]
+
+    def _task_definitions(self, domain: str) -> dict:
+        tasks = self.knowledge.get(domain, {}).get("tasks", {})
+        return tasks if isinstance(tasks, dict) else {}
+
+    def _task_aliases(self, domain: str, task_id: str, info: dict) -> list[str]:
+        aliases = [task_id.replace("_", " ")]
+        aliases.extend(str(x) for x in self._as_list(info.get("aliases")))
+        # YAML may use both IDs and display-like aliases; normalize and dedupe.
+        return list(dict.fromkeys(self.normalize(x) for x in aliases if self.normalize(x)))
+
+    # ------------------------------------------------------------------
+    # Domain and task inference
+    # ------------------------------------------------------------------
+    def _strip_algorithm_mentions(self, text: str, domain: str) -> str:
+        """Remove full model names before task matching.
+
+        This prevents a requested estimator such as "Logistic Regression"
+        from being mistaken for the project's task being regression.
+        Standalone task wording (for example, "build a regression model")
+        remains available after the model phrase is removed.
+        """
+        algorithms = self.knowledge.get(domain, {}).get("algorithms", {})
+        phrases = []
+        if isinstance(algorithms, dict):
+            for algorithm_id, info in algorithms.items():
+                if not isinstance(info, dict):
+                    continue
+                phrases.extend([algorithm_id.replace("_", " "), info.get("display_name", "")])
+                phrases.extend(str(x) for x in self._as_list(info.get("aliases")))
+        for phrase in sorted({self.normalize(x) for x in phrases if self.normalize(x)},
+                             key=len, reverse=True):
+            text = re.sub(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", " ", text)
+        return re.sub(r"\s+", " ", text).strip()
+
+    def _yaml_task_evidence(self, text: str, domain: str) -> list[dict]:
+        text = self._strip_algorithm_mentions(text, domain)
+        results = []
+        for task_id, info in self._task_definitions(domain).items():
+            if not isinstance(info, dict):
+                continue
+            matched = [a for a in self._task_aliases(domain, task_id, info)
+                       if self.contains_phrase(text, a)]
             if matched:
+                # Longer/more specific aliases carry more evidence. A generic
+                # single-word alias such as "classification" is still strong.
+                score = sum(3 + 2 * len(alias.split()) for alias in matched)
+                results.append({"task": task_id, "raw_score": score,
+                                "matched_terms": matched, "source": "yaml_alias"})
+        return results
 
-                selected.append({
+    def _cue_evidence(self, text: str, domain: str) -> dict[str, list[str]]:
+        text = self._strip_algorithm_mentions(text, domain)
+        evidence = {}
+        for task_id, phrases in self.TASK_CUES.items():
+            if task_id not in self._task_definitions(domain):
+                continue
+            hits = [p for p in phrases if self.contains_phrase(text, p)]
+            if hits:
+                evidence[task_id] = hits
+        return evidence
 
-                    "id": algorithm_id,
-
-                    "name": display_name,
-
-                    "selection_type": "user_specified"
-
-                })
-
-        return selected
-
-    # --------------------------------------------------
-    # AUTOMATIC ALGORITHM RECOMMENDATIONS
-    # --------------------------------------------------
-
-    def recommend_algorithms(self, domain, task):
-
-        data = self.knowledge[domain]
-
-        recommendations = []
-
-        for algorithm_id, info in data.get(
-            "algorithms", {}
-        ).items():
-
-            if task in info.get("supported_tasks", []):
-
-                recommendations.append({
-
-                    "id": algorithm_id,
-
-                    "name": info.get(
-                        "display_name",
-                        algorithm_id
-                    ),
-
-                    "selection_type": "recommended",
-
-                    "strengths": info.get("strengths", []),
-
-                    "limitations": info.get("limitations", [])
-
-                })
-
-        return recommendations
-
-    # --------------------------------------------------
-    # INTERFACE DETECTION
-    # --------------------------------------------------
-
-    def detect_interface(self, description):
-
+    def detect_domain_scores(self, description: str) -> dict[str, int]:
         text = self.normalize(description)
+        scores = {d: 0 for d in self.SUPPORTED_DOMAINS}
+        for domain, cues in self.DOMAIN_CUES.items():
+            for cue in cues:
+                if self.contains_phrase(text, cue):
+                    scores[domain] += 2 + len(cue.split())
+        for domain in self.SUPPORTED_DOMAINS:
+            for task_id, info in self._task_definitions(domain).items():
+                if not isinstance(info, dict):
+                    continue
+                for alias in self._task_aliases(domain, task_id, info):
+                    if self.contains_phrase(text, alias):
+                        scores[domain] += 2 + len(alias.split())
+        dataset = self.detect_dataset(description)
+        dataset_name = (dataset.get("name") or "").lower()
+        for hint_name, (hint_domain, _) in self.DATASET_DOMAIN_HINTS.items():
+            if hint_name in dataset_name:
+                scores[hint_domain] += 3
+        return scores
 
-        if self.contains_phrase(text, "fastapi"):
-            return "fastapi"
+    def detect_domain(self, description: str) -> str | None:
+        scores = self.detect_domain_scores(description)
+        best = max(scores, key=scores.get)
+        if scores[best] == 0:
+            return None
+        ordered = sorted(scores.values(), reverse=True)
+        if len(ordered) > 1 and ordered[0] == ordered[1]:
+            return None
+        return best
 
-        if self.contains_phrase(text, "flask"):
-            return "flask"
+    def rank_tasks(self, description: str, domain: str) -> list[dict]:
+        """Return task candidates with relative heuristic percentages."""
+        text = self.normalize(description)
+        definitions = self._task_definitions(domain)
+        yaml_evidence = {x["task"]: x for x in self._yaml_task_evidence(text, domain)}
+        cue_evidence = self._cue_evidence(text, domain)
+        scores: dict[str, float] = {task: 0.0 for task in definitions}
 
-        if self.contains_phrase(text, "streamlit"):
-            return "streamlit"
+        for task_id, match in yaml_evidence.items():
+            scores[task_id] += match["raw_score"] * 2.0
+        for task_id, hits in cue_evidence.items():
+            scores[task_id] += sum(10 + 4 * len(p.split()) for p in hits)
 
-        if self.contains_any(text, [
+        # Generic verbs are intentionally low-weight and never decide between
+        # classification and regression by themselves.
+        if self.contains_phrase(text, "predict") or self.contains_phrase(text, "prediction"):
+            for task_id in ("classification", "regression", "text_classification",
+                            "sentiment_analysis", "text_regression"):
+                if task_id in scores:
+                    scores[task_id] += 2
 
-            "no interface",
-            "without interface",
-            "without a website",
-            "cli only",
-            "command line only"
+        if self.contains_phrase(text, "dataset") or self.contains_phrase(text, "data"):
+            for task_id in scores:
+                scores[task_id] += 0.25
 
-        ]):
+        # A task cue should beat an overlapping generic YAML alias. Example:
+        # "classification ... predict species" must not be tied with regression
+        # merely because its YAML contains "predict a value".
+        strong_tasks = set(cue_evidence)
+        if strong_tasks:
+            for task_id in list(scores):
+                if task_id not in strong_tasks and task_id in {
+                    "classification", "regression", "text_classification",
+                    "sentiment_analysis", "text_regression",
+                }:
+                    scores[task_id] *= 0.35
 
+        # Dataset names provide a useful prior, but explicit user wording wins.
+        dataset = self.detect_dataset(description)
+        dataset_name = (dataset.get("name") or "").lower()
+        for hint_name, (hint_domain, hint_task) in self.DATASET_DOMAIN_HINTS.items():
+            if hint_name in dataset_name and hint_domain == domain and hint_task in scores:
+                scores[hint_task] += 7
+
+        # Keep only candidates that have evidence. If the request is generic,
+        # show the domain's available task choices rather than inventing one.
+        positive = {k: v for k, v in scores.items() if v > 0}
+        if not positive:
+            positive = {k: 1.0 for k in scores}
+        total = sum(positive.values()) or 1.0
+        ranked = [
+            {
+                "task": task_id,
+                "name": self._task_display_name(task_id),
+                "score": round(value / total * 100, 1),
+                "matched_terms": yaml_evidence.get(task_id, {}).get("matched_terms", [])
+                                  + cue_evidence.get(task_id, []),
+            }
+            for task_id, value in positive.items()
+        ]
+        ranked.sort(key=lambda item: -item["score"])
+        return ranked
+
+    @staticmethod
+    def _task_display_name(task_id: str) -> str:
+        return task_id.replace("_", " ").title()
+
+    def match_task(self, description: str, domain: str) -> dict | None:
+        ranked = self.rank_tasks(description, domain)
+        if not ranked:
+            return None
+        top = ranked[0]
+        # A single candidate is accepted only when it has meaningful evidence.
+        # Explicitly generic requests should still prompt the user to choose.
+        text = self.normalize(description)
+        explicit = any(
+            self.contains_phrase(text, cue)
+            for cues in self.TASK_CUES.values() for cue in cues
+        )
+        if not explicit and top["score"] < 55:
+            return {"ambiguous": True, "candidates": ranked}
+        if len(ranked) > 1 and top["score"] - ranked[1]["score"] < 12 and not explicit:
+            return {"ambiguous": True, "candidates": ranked}
+        return {
+            "task": top["task"],
+            "score": top["score"],
+            "matched_terms": top["matched_terms"],
+            "candidates": ranked,
+        }
+
+    # ------------------------------------------------------------------
+    # Project metadata extraction
+    # ------------------------------------------------------------------
+    def extract_project_name(self, description: str) -> str:
+        text = self.normalize(description)
+        text = re.sub(r"^(build|create|develop|make|design|implement|generate)\s+", "", text)
+        text = re.sub(r"^(an|a|the)\s+", "", text)
+        for phrase in (" using ", " with ", " that ", " where ", " which ",
+                       " and compare ", " and include ", " streamlit ", " fastapi ", " flask "):
+            if phrase in f" {text} ":
+                text = text.split(phrase.strip(), 1)[0]
+        text = re.sub(r"\b(project|system|application|app|model)\b", " ", text)
+        words = re.sub(r"\s+", " ", text).strip().split()[:6]
+        name = "_".join(w.capitalize() for w in words)
+        name = re.sub(r"[^A-Za-z0-9_]", "", name)
+        return name[:60].strip("_") or "Generated_Project"
+
+    def detect_dataset(self, description: str) -> dict:
+        raw = description.strip()
+        # Capture arbitrary dataset names in common natural-language forms.
+        patterns = (
+            r"\b(?:for|using|with|on)\s+([A-Za-z0-9][A-Za-z0-9 _.-]{0,70}?)\s+dataset\b",
+            r"\b([A-Za-z0-9][A-Za-z0-9 _.-]{0,70}?)\s+dataset\b",
+        )
+        name = None
+        for pattern in patterns:
+            match = re.search(pattern, raw, flags=re.IGNORECASE)
+            if match:
+                name = re.sub(r"\s+", " ", match.group(1)).strip(" ._-")
+                break
+        if name:
+            # Avoid capturing generic leading words such as "the" or "my".
+            name = re.sub(r"^(the|my|uploaded|provided|custom)\s+", "", name, flags=re.I)
+            name = name.strip()
+        user_provided = bool(re.search(
+            r"\b(my|uploaded|provided|custom|own)\s+(?:csv\s+)?dataset\b|\bcsv file\b|\buploaded csv\b",
+            raw, flags=re.IGNORECASE,
+        ))
+        return {
+            "name": name or None,
+            "provided_by_user": user_provided,
+            "path": None,
+        }
+
+    def detect_interface(self, description: str) -> str:
+        text = self.normalize(description)
+        for interface in ("fastapi", "flask", "streamlit"):
+            if any(self.contains_phrase(text, alias)
+                   for alias in self.INTERFACE_ALIASES[interface]):
+                return interface
+        if any(self.contains_phrase(text, x) for x in self.INTERFACE_ALIASES["none"]):
             return "none"
-
         return "streamlit"
 
-    # --------------------------------------------------
-    # DATASET DETECTION
-    # --------------------------------------------------
-
-    def detect_dataset(self, description):
-
+    # ------------------------------------------------------------------
+    # YAML-driven algorithm / preprocessing / representation extraction
+    # ------------------------------------------------------------------
+    def detect_algorithms(self, description: str, domain: str) -> list[dict]:
         text = self.normalize(description)
-
-        known_datasets = {
-
-            "imdb": "IMDb",
-            "mnist": "MNIST",
-            "iris": "Iris",
-            "titanic": "Titanic",
-            "housing": "Housing Dataset"
-
-        }
-
-        for keyword, dataset_name in known_datasets.items():
-
-            if self.contains_phrase(text, keyword):
-
-                return {
-
-                    "name": dataset_name,
-
-                    "provided_by_user": False
-
-                }
-
-        if self.contains_any(text, [
-
-            "my dataset",
-            "uploaded dataset",
-            "provided dataset",
-            "csv file",
-            "uploaded csv",
-            "input dataset"
-
-        ]):
-
-            return {
-
-                "name": None,
-
-                "provided_by_user": True
-
-            }
-
-        return {
-
-            "name": None,
-
-            "provided_by_user": False
-
-        }
-
-    # --------------------------------------------------
-    # PREPROCESSING
-    # --------------------------------------------------
-
-    def get_preprocessing(self, domain, description):
-
-        data = self.knowledge[domain]
-
-        preprocessing = data.get("preprocessing", {})
-
-        text = self.normalize(description)
-
+        algorithms = self.knowledge[domain].get("algorithms", {})
         selected = []
-
-        for operation_id, info in preprocessing.items():
-
-            aliases = info.get("aliases", [])
-
-            if any(
-                self.contains_phrase(text, str(alias))
-                for alias in aliases
-            ):
-
-                selected.append(operation_id)
-
-        if not selected:
-
-            if domain == "nlp":
-
-                selected = [
-                    "text_cleaning",
-                    "tokenization"
-                ]
-
-            else:
-
-                selected = [
-                    "missing_value_handling",
-                    "categorical_encoding"
-                ]
-
+        if not isinstance(algorithms, dict):
+            return selected
+        for algorithm_id, info in algorithms.items():
+            if not isinstance(info, dict):
+                continue
+            names = [algorithm_id.replace("_", " "), info.get("display_name", "")]
+            names.extend(str(x) for x in self._as_list(info.get("aliases")))
+            if any(self.contains_phrase(text, self.normalize(name))
+                   for name in names if name):
+                selected.append({
+                    "id": algorithm_id,
+                    "name": info.get("display_name", algorithm_id),
+                    "selection_type": "user_specified",
+                })
         return selected
 
-    # --------------------------------------------------
-    # REPRESENTATION DETECTION
-    # --------------------------------------------------
-
-    def detect_representations(self, description, domain):
-
-        if domain != "nlp":
-            return []
-
-        representations = self.nlp.get(
-            "representations", {}
-        )
-
-        text = self.normalize(description)
-
-        selected = []
-
-        for representation_id, info in representations.items():
-
-            names = [
-
-                representation_id.replace("_", " "),
-
-                info.get("display_name", "")
-
-            ] + info.get("aliases", [])
-
-            if any(
-
-                self.contains_phrase(text, str(name))
-
-                for name in names
-
-                if name
-
-            ):
-
-                selected.append(representation_id)
-
-        if not selected:
-            selected = ["tfidf"]
-
-        return selected
-
-    # --------------------------------------------------
-    # COMPATIBILITY VALIDATION
-    # --------------------------------------------------
-
-    def validate_algorithms(self, algorithms, task, domain):
-
-        valid = []
-
-        errors = []
-
-        domain_data = self.knowledge[domain]
-
-        available_algorithms = domain_data.get(
-            "algorithms", {}
-        )
-
+    def validate_algorithms(self, algorithms: list[dict], task: str, domain: str):
+        knowledge_algorithms = self.knowledge[domain].get("algorithms", {})
+        valid, errors = [], []
         for algorithm in algorithms:
-
             algorithm_id = algorithm["id"]
-
-            info = available_algorithms.get(algorithm_id)
-
-            if info is None:
-
+            details = knowledge_algorithms.get(algorithm_id, {})
+            supported = self._as_list(details.get("supported_tasks"))
+            if task not in supported:
                 errors.append(
-
-                    f"Unknown algorithm '{algorithm_id}' "
-                    f"for domain '{domain}'."
-
+                    f"{details.get('display_name', algorithm_id)} does not support task '{task}'."
                 )
-
-                continue
-
-            supported_tasks = info.get(
-                "supported_tasks", []
-            )
-
-            if task not in supported_tasks:
-
-                errors.append(
-
-                    f"{info.get('display_name', algorithm_id)} "
-                    f"does not support task '{task}'. "
-                    f"Supported tasks: {supported_tasks}"
-
-                )
-
-                continue
-
-            valid.append(algorithm)
-
+            else:
+                valid.append(algorithm)
         return valid, errors
 
-    # --------------------------------------------------
-    # MODEL SELECTION CONFIGURATION
-    # --------------------------------------------------
+    def detect_preprocessing(self, description: str, domain: str) -> list[str]:
+        text = self.normalize(description)
+        operations = self.knowledge[domain].get("preprocessing", {})
+        selected = []
+        if isinstance(operations, dict):
+            for operation_id, info in operations.items():
+                if not isinstance(info, dict):
+                    continue
+                aliases = [operation_id.replace("_", " ")]
+                aliases.extend(str(x) for x in self._as_list(info.get("aliases")))
+                if any(self.contains_phrase(text, self.normalize(a)) for a in aliases):
+                    selected.append(operation_id)
+        if not selected:
+            defaults = self.knowledge[domain].get("defaults", {})
+            if domain == "nlp":
+                selected = [x for x in ("text_cleaning", "tokenization")
+                            if x in operations] if isinstance(operations, dict) else []
+            else:
+                selected = [x for x in ("missing_value_handling", "categorical_encoding")
+                            if x in operations] if isinstance(operations, dict) else []
+        return list(dict.fromkeys(selected))
 
-    def get_model_selection_config(self, domain, task):
+    def detect_representations(self, description: str, domain: str) -> list[str]:
+        if domain != "nlp":
+            return []
+        text = self.normalize(description)
+        representations = self.nlp.get("representations", {})
+        if not isinstance(representations, dict):
+            return []
+        selected = []
+        for representation_id, info in representations.items():
+            if not isinstance(info, dict):
+                continue
+            names = [representation_id.replace("_", " "), info.get("display_name", "")]
+            names.extend(str(x) for x in self._as_list(info.get("aliases")))
+            if any(self.contains_phrase(text, self.normalize(x)) for x in names if x):
+                selected.append(representation_id)
+        if not selected and "tfidf" in representations:
+            selected = ["tfidf"]
+        return list(dict.fromkeys(selected))
 
-        if domain == "ml" and task == "regression":
-
-            return {
-
-                "enabled": True,
-
-                "strategy": "cross_validation",
-
-                "primary_metric": "rmse",
-
-                "optimization_direction": "minimize",
-
-                "secondary_metrics": [
-                    "mae",
-                    "r2"
-                ],
-
-                "save_best_model": True,
-
-                "compare_models": True,
-
-                "use_test_set_for_selection": False
-
-            }
-
+    def get_model_selection_config(self, domain: str, task: str, task_info: dict) -> dict:
+        # Preserve the existing downstream contract while taking metrics from YAML.
+        metrics = self._as_list(task_info.get("default_metrics"))
+        primary = None
+        direction = None
         if domain == "ml" and task == "classification":
-
-            return {
-
-                "enabled": True,
-
-                "strategy": "cross_validation",
-
-                "primary_metric": "f1",
-
-                "optimization_direction": "maximize",
-
-                "secondary_metrics": [
-                    "accuracy",
-                    "precision",
-                    "recall"
-                ],
-
-                "save_best_model": True,
-
-                "compare_models": True,
-
-                "use_test_set_for_selection": False
-
-            }
-
+            primary, direction = ("f1" if "f1" in metrics else (metrics[0] if metrics else None)), "maximize"
+        elif domain == "ml" and task == "regression":
+            primary, direction = ("rmse" if "rmse" in metrics else (metrics[0] if metrics else None)), "minimize"
+        enabled = bool(metrics) and task in {"classification", "regression", "text_classification",
+                                             "sentiment_analysis", "text_regression", "text_clustering"}
         return {
-
-            "enabled": False,
-
-            "strategy": None,
-
-            "primary_metric": None,
-
-            "optimization_direction": None,
-
-            "secondary_metrics": [],
-
-            "save_best_model": False,
-
-            "compare_models": False,
-
-            "use_test_set_for_selection": False
-
+            "enabled": enabled,
+            "strategy": "cross_validation" if enabled else None,
+            "primary_metric": primary,
+            "optimization_direction": direction,
+            "secondary_metrics": [m for m in metrics if m != primary],
+            "save_best_model": enabled,
+            "compare_models": enabled,
+            "use_test_set_for_selection": False,
+            **({"metric_selection": "task_compatible"} if domain == "nlp" and enabled else {}),
         }
 
-    # --------------------------------------------------
-    # MAIN ANALYSIS
-    # --------------------------------------------------
-
-    def analyze(self, description):
-
+    # ------------------------------------------------------------------
+    # Main analysis
+    # ------------------------------------------------------------------
+    def analyze(self, description: str, selected_domain: str | None = None,
+                selected_task: str | None = None) -> dict:
         if not isinstance(description, str) or not description.strip():
+            raise ValueError("Please enter a project description.")
 
-            raise ValueError(
-                "Please enter a project description."
-            )
+        original = description.strip()
+        normalized = self.normalize(original)
+        domain_scores = self.detect_domain_scores(original)
+        domain = selected_domain or self.detect_domain(original)
 
-        description = description.strip()
-
-        # 1. Detect domain.
-
-        domain = self.detect_domain(description)
-
-        # 2. Detect task.
-
-        task_match = self.match_task(
-            description,
-            domain
-        )
-
-        if not task_match:
-
+        if domain not in self.SUPPORTED_DOMAINS:
+            candidates = sorted(domain_scores, key=domain_scores.get, reverse=True)
+            if not any(domain_scores.values()):
+                display_scores = {d: 1 for d in candidates}
+            else:
+                display_scores = domain_scores
+            total = sum(display_scores.values()) or 1
+            domain_candidates = [
+                {"domain": d, "name": "Machine Learning" if d == "ml" else "Natural Language Processing",
+                 "score": round(display_scores[d] / total * 100, 1)}
+                for d in candidates
+            ]
             return {
-
-                "success": False,
-
-                "needs_clarification": True,
-
-                "message": (
-
-                    "Could not identify the project task. "
-
-                    "Please describe what the model should predict, "
-
-                    "classify, extract, summarize or discover."
-
-                )
-
+                "success": False, "needs_clarification": True,
+                "message": "Which type of input data will the project use?",
+                "clarification_type": "domain", "candidates": domain_candidates,
             }
 
-        task = task_match["task"]
-
-        # 3. Detect explicitly selected algorithms.
-
-        specified_algorithms = self.detect_algorithms(
-            description,
-            domain
-        )
-
-        # 4. Respect user algorithm selection.
-
-        if specified_algorithms:
-
-            selected_algorithms = specified_algorithms
-
-            algorithm_mode = "user_specified"
-
+        task_candidates = self.rank_tasks(original, domain)
+        if selected_task:
+            if selected_task not in self._task_definitions(domain):
+                return {
+                    "success": False, "needs_clarification": True,
+                    "message": f"'{selected_task}' is not a supported task in the {domain} knowledge file.",
+                    "clarification_type": "invalid_task", "domain": domain,
+                    "candidates": task_candidates,
+                }
+            task = selected_task
+            task_match = next((x for x in task_candidates if x["task"] == task),
+                              {"task": task, "score": 0.0, "matched_terms": []})
         else:
+            match = self.match_task(original, domain)
+            if not match or match.get("ambiguous"):
+                return {
+                    "success": False, "needs_clarification": True,
+                    "message": "Select the primary task so I can build the correct pipeline.",
+                    "clarification_type": "task", "domain": domain,
+                    "candidates": task_candidates,
+                }
+            task = match["task"]
+            task_match = match
 
-            selected_algorithms = self.recommend_algorithms(
-                domain,
-                task
-            )
-
-            algorithm_mode = "automatic_recommendation"
-
-        # 5. Validate algorithms.
-
-        valid_algorithms, errors = self.validate_algorithms(
-            selected_algorithms,
-            task,
-            domain
-        )
-
-        if errors:
-
+        task_info = self._task_definitions(domain).get(task, {})
+        specified = self.detect_algorithms(original, domain)
+        valid_algorithms, algorithm_errors = self.validate_algorithms(specified, task, domain)
+        if algorithm_errors:
             return {
-
-                "success": False,
-
-                "needs_clarification": True,
-
-                "message": "Algorithm compatibility issue.",
-
-                "errors": errors
-
+                "success": False, "needs_clarification": True,
+                "message": "One or more requested algorithms are incompatible with the selected task.",
+                "clarification_type": "algorithm_compatibility", "domain": domain,
+                "task": task, "errors": algorithm_errors,
+                "candidates": task_candidates,
             }
 
-        if not valid_algorithms:
+        dataset = self.detect_dataset(original)
+        preprocessing = self.detect_preprocessing(original, domain)
+        representations = self.detect_representations(original, domain)
+        project_name = self.extract_project_name(original)
 
-            return {
-
-                "success": False,
-
-                "needs_clarification": True,
-
-                "message": (
-
-                    "No compatible algorithms were found "
-
-                    "for the selected task."
-
-                )
-
-            }
-
-        # 6. Task details.
-
-        task_info = self.knowledge[domain]["tasks"][task]
-
-        metrics = task_info.get(
-            "default_metrics", []
-        )
-
-        # 7. Detect interface.
-
-        interface = self.detect_interface(description)
-
-        # 8. Detect dataset.
-
-        dataset = self.detect_dataset(description)
-
-        # 9. Detect preprocessing.
-
-        preprocessing = self.get_preprocessing(
-            domain,
-            description
-        )
-
-        # 10. Detect representations.
-
-        representations = self.detect_representations(
-            description,
-            domain
-        )
-
-        # 11. Extract project name.
-
-        project_name = self.extract_project_name(
-            description
-        )
-
-        # 12. Model selection configuration.
-
-        model_selection = self.get_model_selection_config(
-            domain,
-            task
-        )
-
-        # 13. Build architecture.
+        metrics = self._as_list(task_info.get("default_metrics", []))
 
         architecture = {
-
             "project_name": project_name,
-
             "domain": domain,
-
             "task": task,
-
-            "task_description": task_info.get(
-                "description", ""
-            ),
-
-            "original_description": description,
-
-            "algorithms": valid_algorithms,
-
-            "algorithm_mode": algorithm_mode,
-
+            "task_description": task_info.get("description", ""),
+            "original_description": original,
+            # The description-mode Recommender consumes algorithm IDs, not
+            # the richer detection dictionaries returned by detect_algorithms.
+            "algorithms": [item["id"] for item in valid_algorithms],
+            "algorithm_mode": "user_specified" if valid_algorithms else "automatic",
             "preprocessing": preprocessing,
-
             "representations": representations,
-
             "evaluation_metrics": metrics,
-
             "dataset": dataset,
-
-            "interface": interface,
-
-            "model_selection": model_selection,
-
+            "interface": self.detect_interface(original),
+            "model_selection": self.get_model_selection_config(domain, task, task_info),
             "generation": {
-
                 "include_preprocessing": True,
-
                 "include_training": True,
-
                 "include_prediction": True,
-
                 "include_evaluation": True,
-
-                "include_web_app": interface != "none",
-
+                "include_web_app": self.detect_interface(original) != "none",
                 "include_readme": True,
-
-                "include_requirements": True
-
+                "include_requirements": True,
             },
-
-            "validation": {
-
-                "is_valid": True,
-
-                "errors": []
-
-            }
-
+            "task_detection": {
+                "score": task_match.get("score"),
+                "matched_terms": task_match.get("matched_terms", []),
+                "candidate_scores": task_candidates,
+                "score_type": "relative_heuristic_percentage",
+            },
+            "validation": {"is_valid": True, "errors": [], "warnings": []},
         }
-
-        return {
-
-            "success": True,
-
-            "needs_clarification": False,
-
-            "architecture": architecture
-
-        }
+        return {"success": True, "needs_clarification": False, "architecture": architecture}
 
 
-# --------------------------------------------------
-# PUBLIC FUNCTION FOR APP.PY
-# --------------------------------------------------
-
-def analyze_description(description):
-
-    analyzer = DescriptionAnalyzer()
-
-    return analyzer.analyze(description)
+def analyze_description(description: str, selected_domain: str | None = None,
+                         selected_task: str | None = None) -> dict:
+    """Public entry point. Optional selections allow a caller to resume after clarification."""
+    return DescriptionAnalyzer().analyze(
+        description,
+        selected_domain=selected_domain,
+        selected_task=selected_task,
+    )

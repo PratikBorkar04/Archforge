@@ -1,12 +1,23 @@
 
+"""
+Description-Based Project Generator
+-----------------------------------
+Generates a standalone ML project from PipelineBuilder output.
+
+Supported:
+- Tabular classification
+- Tabular regression
+
+Manual Mode is not affected.
+"""
+
+from pathlib import Path
 import json
 import re
 import shutil
 import textwrap
-from pathlib import Path
 
 from rich.console import Console
-
 
 console = Console()
 
@@ -33,1297 +44,1031 @@ import sys
 import subprocess
 from pathlib import Path
 
-# ------------------------------------------------------------
-# Launch Streamlit when the generated app is run with Python
-# ------------------------------------------------------------
+PROJECT_DIR = Path(__file__).resolve().parent
 
-if __name__ == "__main__" and not os.environ.get(
-    "ARCHFORGE_STREAMLIT_CHILD"
+if (
+    __name__ == "__main__"
+    and os.environ.get("ARCHFORGE_STREAMLIT_CHILD") != "1"
 ):
-    environment = os.environ.copy()
-    environment["ARCHFORGE_STREAMLIT_CHILD"] = "1"
+    env = os.environ.copy()
+    env["ARCHFORGE_STREAMLIT_CHILD"] = "1"
 
-    app_path = str(Path(__file__).resolve())
+    command = [
+        sys.executable,
+        "-m",
+        "streamlit",
+        "run",
+        str(Path(__file__).resolve()),
+        "--server.address",
+        "localhost",
+        "--server.port",
+        "8501",
+    ]
 
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "streamlit",
-            "run",
-            app_path,
-            "--server.address=127.0.0.1",
-            "--server.port=8501",
-            "--server.headless=true",
-        ],
-        env=environment,
-        check=False,
+    raise SystemExit(
+        subprocess.call(
+            command,
+            cwd=str(PROJECT_DIR),
+            env=env,
+        )
     )
 
-    sys.exit(0)
-
-
-# ------------------------------------------------------------
-# Imports
-# ------------------------------------------------------------
 
 import streamlit as st
 import pandas as pd
 import numpy as np
 import joblib
 
-from sklearn.model_selection import train_test_split
-from sklearn.compose import ColumnTransformer
+from sklearn.model_selection import train_test_split, cross_val_score
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
 
 from sklearn.metrics import (
     accuracy_score,
     precision_score,
     recall_score,
     f1_score,
-    confusion_matrix,
-    classification_report,
     mean_absolute_error,
     mean_squared_error,
     r2_score,
 )
 
-from sklearn.linear_model import (
-    LinearRegression,
-    LogisticRegression,
-)
-
+from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
-
 from sklearn.ensemble import (
     RandomForestClassifier,
     RandomForestRegressor,
     GradientBoostingClassifier,
     GradientBoostingRegressor,
 )
-
 from sklearn.svm import SVC, SVR
-
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 
-from sklearn.naive_bayes import GaussianNB
 
-
-# ------------------------------------------------------------
-# Project configuration
-# ------------------------------------------------------------
-
-DOMAIN = __DOMAIN__
+PROJECT_NAME = __PROJECT_NAME__
 TASK = __TASK__
 MODEL_IDS = __MODEL_IDS__
 
-PROJECT_DIR = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_DIR / "data"
 ARTIFACT_DIR = PROJECT_DIR / "artifacts"
 
+MODEL_PATH = ARTIFACT_DIR / "best_model.joblib"
+COMPARISON_PATH = ARTIFACT_DIR / "model_comparison.csv"
+
+DATA_DIR.mkdir(exist_ok=True)
 ARTIFACT_DIR.mkdir(exist_ok=True)
 
-MODEL_PATH = ARTIFACT_DIR / "best_model.pkl"
-METADATA_PATH = ARTIFACT_DIR / "model_metadata.pkl"
-
-
-# ------------------------------------------------------------
-# Streamlit page
-# ------------------------------------------------------------
-
 st.set_page_config(
-    page_title="ArchForge ML Application",
-    page_icon="🤖",
+    page_title=PROJECT_NAME,
+    page_icon="📊",
     layout="wide",
 )
 
-st.title("🤖 ArchForge Machine Learning Application")
-
-st.caption(
-    "Generated automatically by ArchForge Description-Based Mode"
-)
-
-st.write(
-    f"**Domain:** {DOMAIN.upper()}  |  "
-    f"**Configured Task:** {TASK.replace('_', ' ').title()}"
-)
-
-st.divider()
+st.title(PROJECT_NAME)
+st.caption(f"Task: {TASK.replace('_', ' ').title()}")
 
 
-# ------------------------------------------------------------
-# Dataset loading
-# ------------------------------------------------------------
+# ============================================================
+# MODEL FACTORY
+# ============================================================
 
-@st.cache_data
-def load_csv(file):
-    return pd.read_csv(file)
+def get_model(model_id):
 
+    if model_id == "linear_regression" and TASK == "regression":
+        return LinearRegression()
 
-def get_initial_dataset():
-    dataset_path = DATA_DIR / "dataset.csv"
+    if model_id == "logistic_regression" and TASK == "classification":
+        return LogisticRegression(max_iter=2000)
 
-    if dataset_path.exists():
-        try:
-            return pd.read_csv(dataset_path)
-        except Exception as error:
-            st.error(f"Could not load the included dataset: {error}")
+    if model_id == "decision_tree":
+        if TASK == "classification":
+            return DecisionTreeClassifier(random_state=42)
+        return DecisionTreeRegressor(random_state=42)
+
+    if model_id == "random_forest":
+        if TASK == "classification":
+            return RandomForestClassifier(
+                n_estimators=200,
+                random_state=42,
+                n_jobs=-1,
+            )
+        return RandomForestRegressor(
+            n_estimators=200,
+            random_state=42,
+            n_jobs=-1,
+        )
+
+    if model_id in (
+        "support_vector_classifier",
+        "support_vector_machine",
+    ):
+        if TASK == "classification":
+            return SVC()
+
+    if model_id == "support_vector_regression":
+        if TASK == "regression":
+            return SVR()
+
+    if model_id == "knn":
+        if TASK == "classification":
+            return KNeighborsClassifier()
+        return KNeighborsRegressor()
+
+    if model_id == "gradient_boosting":
+        if TASK == "classification":
+            return GradientBoostingClassifier(random_state=42)
+        return GradientBoostingRegressor(random_state=42)
 
     return None
 
 
-uploaded_file = st.sidebar.file_uploader(
-    "Upload CSV Dataset",
+# ============================================================
+# PREPROCESSING
+# ============================================================
+
+def build_pipeline(model, X):
+
+    numeric_columns = X.select_dtypes(
+        include=["number"]
+    ).columns.tolist()
+
+    categorical_columns = X.select_dtypes(
+        exclude=["number"]
+    ).columns.tolist()
+
+    transformers = []
+
+    if numeric_columns:
+        numeric_pipeline = Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+        ])
+
+        transformers.append(
+            ("numeric", numeric_pipeline, numeric_columns)
+        )
+
+    if categorical_columns:
+        categorical_pipeline = Pipeline([
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("encoder", OneHotEncoder(handle_unknown="ignore")),
+        ])
+
+        transformers.append(
+            ("categorical", categorical_pipeline, categorical_columns)
+        )
+
+    if not transformers:
+        raise ValueError("No usable feature columns were found.")
+
+    preprocessor = ColumnTransformer(
+        transformers=transformers,
+        remainder="drop",
+    )
+
+    return Pipeline([
+        ("preprocessing", preprocessor),
+        ("model", model),
+    ])
+
+
+# ============================================================
+# DATASET
+# ============================================================
+
+st.header("1. Dataset")
+
+uploaded_file = st.file_uploader(
+    "Upload your CSV dataset",
     type=["csv"],
 )
 
-if uploaded_file is not None:
-    try:
-        df = load_csv(uploaded_file)
-        st.sidebar.success("Dataset uploaded successfully.")
-    except Exception as error:
-        st.error(f"Dataset loading failed: {error}")
-        st.stop()
-else:
-    df = get_initial_dataset()
+default_dataset = DATA_DIR / "dataset.csv"
 
-if df is None:
-    st.info(
-        "Upload a CSV dataset from the sidebar to start "
-        "building your machine learning model."
-    )
+try:
+    if uploaded_file is not None:
+        df = pd.read_csv(uploaded_file)
+    elif default_dataset.exists():
+        df = pd.read_csv(default_dataset)
+        st.info("Using the dataset included with this project.")
+    else:
+        st.info("Upload a CSV file to begin.")
+        st.stop()
+
+except Exception as error:
+    st.error(f"Dataset could not be loaded: {error}")
     st.stop()
 
 if df.empty:
     st.error("The uploaded dataset is empty.")
     st.stop()
 
-# Remove accidental spaces from CSV column names.
-df.columns = df.columns.astype(str).str.strip()
-
-st.subheader("Dataset Overview")
-
-col1, col2, col3 = st.columns(3)
-
-with col1:
-    st.metric("Rows", df.shape[0])
-
-with col2:
-    st.metric("Columns", df.shape[1])
-
-with col3:
-    st.metric("Missing Values", int(df.isna().sum().sum()))
-
-with st.expander("Preview Dataset", expanded=True):
-    st.dataframe(df.head(20), use_container_width=True)
-
-with st.expander("Dataset Information"):
-    information = pd.DataFrame({
-        "Column": df.columns,
-        "Data Type": df.dtypes.astype(str).values,
-        "Missing Values": df.isna().sum().values,
-        "Unique Values": df.nunique().values,
-    })
-
-    st.dataframe(information, use_container_width=True)
-
-
-# ------------------------------------------------------------
-# Task configuration
-# ------------------------------------------------------------
-
-if TASK not in ("regression", "classification"):
-    st.error(
-        "This generated application currently supports "
-        "tabular regression and classification."
-    )
+if len(df.columns) < 2:
+    st.error("The dataset must contain at least two columns.")
     st.stop()
+
+if not df.columns.is_unique:
+    st.error("The dataset contains duplicate column names.")
+    st.stop()
+
+st.write(f"Rows: {len(df)} | Columns: {len(df.columns)}")
+st.dataframe(df.head(10), use_container_width=True)
+
+
+# ============================================================
+# TARGET AND FEATURES
+# ============================================================
+
+st.header("2. Configure Dataset")
 
 target_column = st.selectbox(
-    "Select Target Column",
-    options=list(df.columns),
+    "Select target column",
+    options=df.columns.tolist(),
 )
 
-if target_column not in df.columns:
-    st.stop()
-
-if df[target_column].isna().all():
-    st.error("The selected target column contains only missing values.")
-    st.stop()
-
-X = df.drop(columns=[target_column]).copy()
-y = df[target_column].copy()
-
-if X.empty:
-    st.error("No feature columns are available.")
-    st.stop()
-
-
-# ------------------------------------------------------------
-# Automatic task detection
-# ------------------------------------------------------------
-
-ACTIVE_TASK = TASK
-
-# A regression target must be numeric.
-# If the selected target contains categorical text labels,
-# automatically switch to classification.
-
-if ACTIVE_TASK == "regression":
-
-    numeric_target = pd.to_numeric(
-        y,
-        errors="coerce",
-    )
-
-    if numeric_target.notna().sum() == 0:
-        ACTIVE_TASK = "classification"
-
-        st.warning(
-            "The selected target contains categorical labels. "
-            "The application has automatically switched to "
-            "Classification."
-        )
-
-    else:
-        y = numeric_target
-
-
-# Remove rows where the target is missing.
-valid_rows = y.notna()
-
-X = X.loc[valid_rows].copy()
-y = y.loc[valid_rows].copy()
-
-if len(X) < 2:
-    st.error("At least two valid rows are required for training.")
-    st.stop()
-
-if ACTIVE_TASK == "classification" and y.nunique() < 2:
-    st.error("Classification requires at least two target classes.")
-    st.stop()
-
-st.success(
-    f"Active task: {ACTIVE_TASK.title()}"
-)
-
-st.write("Dataset rows:", len(df))
-st.write("Feature rows:", len(X))
-st.write("Target classes:", y.nunique() if ACTIVE_TASK == "classification" else "Not applicable")
-
-
-# ------------------------------------------------------------
-# Feature preprocessing
-# ------------------------------------------------------------
-
-numeric_features = X.select_dtypes(
-    include=["int64", "float64", "int32", "float32"]
-).columns.tolist()
-
-categorical_features = X.select_dtypes(
-    include=["object", "category", "bool"]
-).columns.tolist()
-
-remaining_features = [
-    column
-    for column in X.columns
-    if column not in numeric_features
-    and column not in categorical_features
+feature_options = [
+    column for column in df.columns
+    if column != target_column
 ]
 
-categorical_features.extend(remaining_features)
+selected_features = st.multiselect(
+    "Select feature columns",
+    options=feature_options,
+    default=feature_options,
+)
 
-transformers = []
-
-if numeric_features:
-    numeric_pipeline = Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
-        ("scaler", StandardScaler()),
-    ])
-
-    transformers.append(
-        ("numeric", numeric_pipeline, numeric_features)
-    )
-
-if categorical_features:
-    categorical_pipeline = Pipeline([
-        ("imputer", SimpleImputer(strategy="most_frequent")),
-        (
-            "encoder",
-            OneHotEncoder(handle_unknown="ignore"),
-        ),
-    ])
-
-    transformers.append(
-        ("categorical", categorical_pipeline, categorical_features)
-    )
-
-if not transformers:
-    st.error("No usable feature columns were found.")
+if not selected_features:
+    st.warning("Select at least one feature column.")
     st.stop()
 
-preprocessor = ColumnTransformer(
-    transformers=transformers,
-    remainder="drop",
-)
+X = df[selected_features].copy()
+y = df[target_column].copy()
+
+valid_target = y.notna()
+X = X.loc[valid_target]
+y = y.loc[valid_target]
+
+if TASK == "regression":
+    y = pd.to_numeric(y, errors="coerce")
+    valid_target = y.notna()
+    X = X.loc[valid_target]
+    y = y.loc[valid_target]
+
+elif TASK == "classification":
+    y = y.astype(str)
+
+    if y.nunique() < 2:
+        st.error("Classification requires at least two target classes.")
+        st.stop()
+
+else:
+    st.error(f"Unsupported task: {TASK}")
+    st.stop()
+
+if len(X) < 5:
+    st.error("At least five valid rows are required.")
+    st.stop()
+
+if X.empty:
+    st.error("No valid training rows remain after target validation.")
+    st.stop()
+
+st.write(f"Valid rows available: {len(X)}")
 
 
-# ------------------------------------------------------------
-# Available machine learning models
-# ------------------------------------------------------------
+# ============================================================
+# TRAINING CONFIGURATION
+# ============================================================
 
-def get_models(task):
+st.header("3. Training Configuration")
 
-    if task == "regression":
-
-        available_models = {
-            "linear_regression": LinearRegression(),
-
-            "decision_tree": DecisionTreeRegressor(
-                random_state=42
-            ),
-
-            "random_forest": RandomForestRegressor(
-                n_estimators=100,
-                random_state=42,
-            ),
-
-            "support_vector_regression": SVR(),
-
-            "knn": KNeighborsRegressor(),
-
-            "gradient_boosting": GradientBoostingRegressor(
-                random_state=42
-            ),
-        }
-
-    else:
-
-        available_models = {
-            "logistic_regression": LogisticRegression(
-                max_iter=1000
-            ),
-
-            "decision_tree": DecisionTreeClassifier(
-                random_state=42
-            ),
-
-            "random_forest": RandomForestClassifier(
-                n_estimators=100,
-                random_state=42,
-            ),
-
-            "support_vector_classifier": SVC(),
-
-            "knn": KNeighborsClassifier(),
-
-            "naive_bayes": GaussianNB(),
-
-            "gradient_boosting": GradientBoostingClassifier(
-                random_state=42
-            ),
-        }
-
-    selected_models = {}
-
-    for model_id in MODEL_IDS:
-        if model_id in available_models:
-            selected_models[model_id] = available_models[model_id]
-
-    # If the recommended model IDs do not match the detected task,
-    # use the complete set of models for the active task.
-    if not selected_models:
-        selected_models = available_models
-
-    return selected_models
-
-
-models = get_models(ACTIVE_TASK)
-
-
-# ------------------------------------------------------------
-# Training configuration
-# ------------------------------------------------------------
-
-st.subheader("Model Training")
-
-st.write(
-    "Choose the test dataset size and train the recommended "
-    "algorithms to compare their performance."
-)
-
-test_size = st.slider(
-    "Test Dataset Percentage",
+test_percentage = st.slider(
+    "Test dataset percentage",
     min_value=10,
     max_value=40,
     value=20,
-    step=5,
 )
 
-random_state = st.number_input(
-    "Random State",
-    min_value=0,
-    max_value=10000,
-    value=42,
+train_button = st.button(
+    "Train and Compare Models",
+    type="primary",
 )
 
-model_names = list(models.keys())
 
-selected_model_names = st.multiselect(
-    "Select Algorithms",
-    options=model_names,
-    default=model_names,
-)
+# ============================================================
+# TRAINING AND EVALUATION
+# ============================================================
 
-if not selected_model_names:
-    st.warning("Select at least one algorithm.")
-    st.stop()
-
-
-# ------------------------------------------------------------
-# Training
-# ------------------------------------------------------------
-
-if st.button("Train Models", type="primary"):
-
-    stratify = None
-
-    if ACTIVE_TASK == "classification":
-
-        class_counts = y.value_counts()
-
-        if class_counts.min() >= 2:
-            stratify = y
+if train_button:
 
     try:
+        stratify_values = None
+
+        if TASK == "classification":
+            class_counts = y.value_counts()
+
+            if class_counts.min() < 2:
+                st.error(
+                    "Every class needs at least two records "
+                    "for a stratified split."
+                )
+                st.stop()
+
+            stratify_values = y
 
         X_train, X_test, y_train, y_test = train_test_split(
             X,
             y,
-            test_size=test_size / 100,
-            random_state=int(random_state),
-            stratify=stratify,
+            test_size=test_percentage / 100,
+            random_state=42,
+            stratify=stratify_values,
         )
 
-    except Exception as error:
-        st.error(f"Train/test split failed: {error}")
+    except ValueError as error:
+        st.error(f"Dataset split failed: {error}")
+        st.stop()
+
+    if len(X_train) < 3 or len(X_test) < 1:
+        st.error("Not enough records for training and testing.")
         st.stop()
 
     results = []
     trained_models = {}
 
     progress = st.progress(0)
+    status = st.empty()
 
-    for index, model_name in enumerate(selected_model_names):
+    compatible_models = []
+
+    for model_id in MODEL_IDS:
+        model = get_model(model_id)
+
+        if model is not None:
+            compatible_models.append((model_id, model))
+
+    if not compatible_models:
+        st.error("No compatible models were configured.")
+        st.stop()
+
+    for index, (model_id, model) in enumerate(compatible_models):
+
+        status.write(f"Training: {model_id}")
 
         try:
+            model_pipeline = build_pipeline(model, X_train)
 
-            pipeline = Pipeline([
-                ("preprocessor", preprocessor),
-                ("model", models[model_name]),
-            ])
+            if TASK == "classification":
+                minimum_class_count = int(
+                    y_train.value_counts().min()
+                )
+                cv = min(5, minimum_class_count)
+                scoring = "f1_weighted"
+            else:
+                cv = min(5, len(X_train))
+                scoring = "neg_root_mean_squared_error"
 
-            pipeline.fit(X_train, y_train)
-
-            predictions = pipeline.predict(X_test)
-
-            if ACTIVE_TASK == "regression":
-
-                mae = mean_absolute_error(
-                    y_test,
-                    predictions,
+            if cv < 2:
+                raise ValueError(
+                    "Insufficient training samples for cross-validation."
                 )
 
-                mse = mean_squared_error(
-                    y_test,
-                    predictions,
-                )
+            cv_scores = cross_val_score(
+                model_pipeline,
+                X_train,
+                y_train,
+                cv=cv,
+                scoring=scoring,
+                error_score="raise",
+            )
 
-                rmse = float(np.sqrt(mse))
+            model_pipeline.fit(X_train, y_train)
 
-                r2 = r2_score(
-                    y_test,
-                    predictions,
-                )
+            predictions = model_pipeline.predict(X_test)
 
-                results.append({
-                    "Algorithm": model_name,
-                    "MAE": round(float(mae), 4),
-                    "MSE": round(float(mse), 4),
-                    "RMSE": round(rmse, 4),
-                    "R2 Score": round(float(r2), 4),
-                })
+            if TASK == "classification":
 
-                trained_models[model_name] = {
-                    "pipeline": pipeline,
-                    "score": r2,
+                row = {
+                    "Algorithm": model_id,
+                    "CV F1": float(cv_scores.mean()),
+                    "Accuracy": accuracy_score(
+                        y_test, predictions
+                    ),
+                    "Precision": precision_score(
+                        y_test,
+                        predictions,
+                        average="weighted",
+                        zero_division=0,
+                    ),
+                    "Recall": recall_score(
+                        y_test,
+                        predictions,
+                        average="weighted",
+                        zero_division=0,
+                    ),
+                    "Test F1": f1_score(
+                        y_test,
+                        predictions,
+                        average="weighted",
+                        zero_division=0,
+                    ),
                 }
 
             else:
 
-                accuracy = accuracy_score(
-                    y_test,
-                    predictions,
+                rmse = float(
+                    np.sqrt(
+                        mean_squared_error(y_test, predictions)
+                    )
                 )
 
-                precision = precision_score(
-                    y_test,
-                    predictions,
-                    average="weighted",
-                    zero_division=0,
-                )
-
-                recall = recall_score(
-                    y_test,
-                    predictions,
-                    average="weighted",
-                    zero_division=0,
-                )
-
-                f1 = f1_score(
-                    y_test,
-                    predictions,
-                    average="weighted",
-                    zero_division=0,
-                )
-
-                results.append({
-                    "Algorithm": model_name,
-                    "Accuracy": round(float(accuracy), 4),
-                    "Precision": round(float(precision), 4),
-                    "Recall": round(float(recall), 4),
-                    "F1 Score": round(float(f1), 4),
-                })
-
-                trained_models[model_name] = {
-                    "pipeline": pipeline,
-                    "score": accuracy,
+                row = {
+                    "Algorithm": model_id,
+                    "CV RMSE": float(-cv_scores.mean()),
+                    "MAE": mean_absolute_error(
+                        y_test, predictions
+                    ),
+                    "Test RMSE": rmse,
+                    "R2": r2_score(y_test, predictions),
                 }
 
+            results.append(row)
+            trained_models[model_id] = model_pipeline
+
         except Exception as error:
+            st.warning(f"{model_id} was skipped: {error}")
 
-            st.warning(
-                f"{model_name} could not be trained: {error}"
-            )
+        progress.progress((index + 1) / len(compatible_models))
 
-        progress.progress(
-            (index + 1) / len(selected_model_names)
-        )
+    status.empty()
 
     if not results:
-        st.error("None of the selected models could be trained.")
+        st.error("All configured models failed.")
         st.stop()
 
-    results_df = pd.DataFrame(results)
+    comparison = pd.DataFrame(results)
 
-    st.session_state["training_results"] = results_df
-    st.session_state["trained_models"] = trained_models
-    st.session_state["X_test"] = X_test
-    st.session_state["y_test"] = y_test
-    st.session_state["active_task"] = ACTIVE_TASK
+    if TASK == "classification":
+        comparison = comparison.sort_values(
+            "CV F1",
+            ascending=False,
+        )
+    else:
+        comparison = comparison.sort_values(
+            "CV RMSE",
+            ascending=True,
+        )
+
+    best_model_name = str(
+        comparison.iloc[0]["Algorithm"]
+    )
+
+    best_model = trained_models[best_model_name]
+
+    joblib.dump(best_model, MODEL_PATH)
+
+    comparison.to_csv(
+        COMPARISON_PATH,
+        index=False,
+    )
+
+    st.session_state["best_model_name"] = best_model_name
+    st.session_state["feature_columns"] = selected_features
     st.session_state["target_column"] = target_column
+    st.session_state["feature_reference"] = X.copy()
+    st.session_state["comparison"] = comparison
+
+    st.success(f"Best model selected: {best_model_name}")
 
 
-# ------------------------------------------------------------
-# Training results
-# ------------------------------------------------------------
+# ============================================================
+# MODEL COMPARISON
+# ============================================================
 
-if "training_results" in st.session_state:
+if "comparison" in st.session_state:
 
-    st.divider()
-    st.subheader("Model Comparison")
-
-    results_df = st.session_state["training_results"]
+    st.header("4. Model Comparison")
 
     st.dataframe(
-        results_df,
+        st.session_state["comparison"],
         use_container_width=True,
     )
 
-    trained_models = st.session_state["trained_models"]
-
-    best_model_name = max(
-        trained_models,
-        key=lambda name: trained_models[name]["score"],
+    st.download_button(
+        "Download Model Comparison",
+        data=st.session_state["comparison"].to_csv(index=False),
+        file_name="model_comparison.csv",
+        mime="text/csv",
     )
 
-    best_model = trained_models[best_model_name]["pipeline"]
 
-    st.success(
-        f"Best Model: {best_model_name}"
-    )
+# ============================================================
+# PREDICTION
+# ============================================================
 
-    st.metric(
-        "Best Model Score",
-        round(
-            float(trained_models[best_model_name]["score"]),
-            4,
-        ),
-    )
+if (
+    MODEL_PATH.exists()
+    and "feature_columns" in st.session_state
+):
 
-    # Save the best model and metadata.
-    joblib.dump(best_model, MODEL_PATH)
+    st.header("5. Make a Prediction")
 
-    metadata = {
-        "model_name": best_model_name,
-        "task": st.session_state["active_task"],
-        "target_column": st.session_state["target_column"],
-        "feature_columns": list(X.columns),
-    }
+    feature_columns = st.session_state["feature_columns"]
+    feature_reference = st.session_state["feature_reference"]
 
-    joblib.dump(metadata, METADATA_PATH)
+    input_values = {}
 
-    st.info(
-        f"Best model saved to: {MODEL_PATH}"
-    )
+    with st.form("prediction_form"):
 
-    # --------------------------------------------------------
-    # Evaluation
-    # --------------------------------------------------------
+        for column in feature_columns:
 
-    st.subheader("Best Model Evaluation")
+            series = feature_reference[column]
 
-    X_test = st.session_state["X_test"]
-    y_test = st.session_state["y_test"]
+            if pd.api.types.is_numeric_dtype(series):
 
-    predictions = best_model.predict(X_test)
+                median_value = series.median()
 
-    if st.session_state["active_task"] == "classification":
+                if pd.isna(median_value):
+                    median_value = 0.0
 
-        st.text(
-            classification_report(
-                y_test,
-                predictions,
-                zero_division=0,
-            )
-        )
+                input_values[column] = st.number_input(
+                    column,
+                    value=float(median_value),
+                )
 
-        cm = confusion_matrix(
-            y_test,
-            predictions,
-        )
+            else:
 
-        st.write("Confusion Matrix")
+                choices = (
+                    series.dropna()
+                    .astype(str)
+                    .value_counts()
+                    .head(50)
+                    .index.tolist()
+                )
 
-        st.dataframe(
-            pd.DataFrame(cm),
-            use_container_width=True,
-        )
-
-    else:
-
-        evaluation = pd.DataFrame({
-            "Actual": np.asarray(y_test),
-            "Predicted": predictions,
-        })
-
-        st.dataframe(
-            evaluation.head(30),
-            use_container_width=True,
-        )
-
-    # --------------------------------------------------------
-    # Download trained model
-    # --------------------------------------------------------
-
-    with open(MODEL_PATH, "rb") as model_file:
-
-        st.download_button(
-            "Download Best Model",
-            data=model_file,
-            file_name="best_model.pkl",
-            mime="application/octet-stream",
-        )
-
-
-# ------------------------------------------------------------
-# Prediction
-# ------------------------------------------------------------
-
-st.divider()
-st.subheader("Make Predictions")
-
-if not MODEL_PATH.exists() or not METADATA_PATH.exists():
-
-    st.info("Train a model first to enable predictions.")
-
-else:
-
-    try:
-
-        saved_model = joblib.load(MODEL_PATH)
-        metadata = joblib.load(METADATA_PATH)
-
-        st.write(
-            f"Using saved model: **{metadata['model_name']}**"
-        )
-
-        st.write(
-            "Enter values for the input features below."
-        )
-
-        feature_columns = metadata["feature_columns"]
-
-        input_values = {}
-
-        with st.form("prediction_form"):
-
-            for column in feature_columns:
-
-                if column not in df.columns:
-                    continue
-
-                if pd.api.types.is_numeric_dtype(df[column]):
-
-                    median_value = df[column].median()
-
-                    if pd.isna(median_value):
-                        median_value = 0
-
-                    input_values[column] = st.number_input(
+                if choices and series.nunique() <= 50:
+                    input_values[column] = st.selectbox(
                         column,
-                        value=float(median_value),
+                        choices,
                     )
-
                 else:
+                    input_values[column] = st.text_input(column)
 
-                    options = (
-                        df[column]
-                        .dropna()
-                        .astype(str)
-                        .unique()
-                        .tolist()
-                    )
+        predict_button = st.form_submit_button(
+            "Predict",
+            type="primary",
+        )
 
-                    options = sorted(options)
+    if predict_button:
 
-                    if options:
-
-                        input_values[column] = st.selectbox(
-                            column,
-                            options=options,
-                        )
-
-                    else:
-
-                        input_values[column] = st.text_input(
-                            column
-                        )
-
-            submitted = st.form_submit_button(
-                "Predict",
-                type="primary",
-            )
-
-        if submitted:
-
-            input_df = pd.DataFrame(
+        try:
+            prediction_input = pd.DataFrame(
                 [input_values],
                 columns=feature_columns,
             )
 
-            prediction = saved_model.predict(input_df)
+            saved_model = joblib.load(MODEL_PATH)
+            prediction = saved_model.predict(prediction_input)[0]
 
-            st.success("Prediction completed.")
-
-            st.metric(
-                "Predicted Value",
-                str(prediction[0]),
+            st.success(
+                f"Predicted {st.session_state['target_column']}: "
+                f"{prediction}"
             )
 
-    except Exception as error:
+        except Exception as error:
+            st.error(f"Prediction failed: {error}")
 
-        st.error(f"Prediction failed: {error}")
+
+# ============================================================
+# SAVED ARTIFACTS
+# ============================================================
+
+if MODEL_PATH.exists():
+    st.sidebar.success("Trained model saved in artifacts/")
+
+if COMPARISON_PATH.exists():
+    st.sidebar.info("Model comparison report saved.")
 
 
-# ------------------------------------------------------------
-# Footer
-# ------------------------------------------------------------
-
-st.divider()
-
-st.caption(
-    "Generated using ArchForge | "
-    "Machine Learning Project Architecture Generator"
-)
 '''
 
 
 # ============================================================
-# ALGORITHM NORMALIZATION
+# MODEL ID NORMALIZATION
 # ============================================================
 
-ALGORITHM_ALIASES = {
-    "linear_regression": "linear_regression",
-    "linear regression": "linear_regression",
+SUPPORTED_MODELS = {
+    "linear_regression",
+    "logistic_regression",
+    "decision_tree",
+    "random_forest",
+    "support_vector_machine",
+    "support_vector_classifier",
+    "support_vector_regression",
+    "knn",
+    "gradient_boosting",
+}
 
-    "logistic_regression": "logistic_regression",
-    "logistic regression": "logistic_regression",
-
-    "decision_tree": "decision_tree",
-    "decision tree": "decision_tree",
-
-    "random_forest": "random_forest",
-    "random forest": "random_forest",
-
-    "support_vector_regression": "support_vector_regression",
-    "support vector regression": "support_vector_regression",
-    "svr": "support_vector_regression",
-
-    "support_vector_classifier": "support_vector_classifier",
-    "support vector classifier": "support_vector_classifier",
+MODEL_ALIASES = {
+    "svm": "support_vector_machine",
     "svc": "support_vector_classifier",
-
-    "svm": "support_vector_classifier",
-
-    "knn": "knn",
-    "k nearest neighbors": "knn",
-    "k-nearest neighbors": "knn",
-
-    "naive_bayes": "naive_bayes",
-    "naive bayes": "naive_bayes",
-
-    "gradient_boosting": "gradient_boosting",
-    "gradient boosting": "gradient_boosting",
-    "gradient boosting regressor": "gradient_boosting",
-    "gradient boosting classifier": "gradient_boosting",
+    "svr": "support_vector_regression",
+    "randomforest": "random_forest",
+    "decisiontree": "decision_tree",
+    "linear_svc": "support_vector_classifier",
+    "gradient_boosted_trees": "gradient_boosting",
+    "k_nearest_neighbors": "knn",
+    "k_nearest_neighbor": "knn",
 }
 
 
-def normalize_algorithms(algorithms, domain, task):
-    """
-    Convert recommendation output into supported model IDs.
-    """
+def normalize_model_id(value):
+    """Normalize one model identifier."""
 
-    if isinstance(algorithms, dict):
-        algorithms = algorithms.get(
-            "algorithms",
-            algorithms.get("models", []),
+    if isinstance(value, dict):
+        value = (
+            value.get("id")
+            or value.get("algorithm_id")
+            or value.get("model_id")
+            or value.get("name")
+            or value.get("algorithm")
         )
 
-    if isinstance(algorithms, str):
-        try:
-            algorithms = json.loads(algorithms)
-        except (ValueError, TypeError):
-            algorithms = re.split(r"[,;\n]+", algorithms)
+    if not isinstance(value, str):
+        return None
 
-    if not isinstance(algorithms, (list, tuple, set)):
-        algorithms = []
+    model_id = value.strip().lower()
+    model_id = model_id.replace("-", "_").replace(" ", "_")
 
-    normalized = []
+    model_id = MODEL_ALIASES.get(model_id, model_id)
 
-    if domain == "ml" and task == "regression":
+    if model_id in SUPPORTED_MODELS:
+        return model_id
 
-        allowed = {
-            "linear_regression",
-            "decision_tree",
-            "random_forest",
-            "support_vector_regression",
-            "knn",
-            "gradient_boosting",
-        }
+    return None
 
-    elif domain == "ml" and task == "classification":
 
-        allowed = {
-            "logistic_regression",
-            "decision_tree",
-            "random_forest",
-            "support_vector_classifier",
-            "knn",
-            "naive_bayes",
-            "gradient_boosting",
-        }
+def normalize_algorithms(data):
+    """
+    Extract model IDs from different supported pipeline structures.
 
-    else:
-        allowed = set()
+    Supports:
+    - List of string IDs
+    - List of algorithm dictionaries
+    - models.selected_algorithms
+    - models.algorithm_details
+    - stages.model_training.algorithms
+    - recommendation.algorithms
+    - Nested model configuration dictionaries
+    """
 
-    for item in algorithms:
+    found = []
 
-        if isinstance(item, dict):
+    def add(value):
+        model_id = normalize_model_id(value)
 
-            item = (
-                item.get("id")
-                or item.get("name")
-                or item.get("algorithm")
-                or ""
-            )
+        if model_id and model_id not in found:
+            found.append(model_id)
 
-        if not isinstance(item, str):
-            continue
+    def inspect(value, depth=0):
 
-        key = item.strip().lower()
+        if value is None or depth > 6:
+            return
 
-        model_id = ALGORITHM_ALIASES.get(key)
+        if isinstance(value, str):
+            add(value)
+            return
 
-        if model_id is None:
+        if isinstance(value, (list, tuple, set)):
+            for item in value:
+                inspect(item, depth + 1)
+            return
 
-            model_id = ALGORITHM_ALIASES.get(
-                key.replace("-", " ")
-            )
+        if not isinstance(value, dict):
+            return
 
-        if model_id and model_id in allowed:
+        # A single algorithm detail object.
+        direct_id = normalize_model_id(value)
 
-            if model_id not in normalized:
-                normalized.append(model_id)
+        if direct_id:
+            add(direct_id)
+            return
 
-    return normalized
+        # Common pipeline keys containing selected algorithms.
+        candidate_keys = (
+            "selected_algorithms",
+            "selected_models",
+            "algorithms",
+            "algorithm_details",
+            "models",
+            "selected",
+            "model_ids",
+            "algorithm_ids",
+            "recommended_algorithms",
+        )
+
+        for key in candidate_keys:
+            if key in value:
+                inspect(value[key], depth + 1)
+
+        # Support nested model-training stages.
+        for key in (
+            "model_training",
+            "stages",
+            "recommendation",
+            "model_selection",
+            "configuration",
+        ):
+            if key in value:
+                inspect(value[key], depth + 1)
+
+    inspect(data)
+
+    return found
 
 
 # ============================================================
-# PROJECT NAME NORMALIZATION
+# PROJECT NAME
 # ============================================================
 
 def safe_project_name(name):
-    """
-    Convert project name into a safe directory name.
-    """
+    """Convert a project name into a safe folder name."""
 
-    name = str(name or "").strip()
+    name = str(name or "Generated_ML_Project").strip()
 
-    name = re.sub(
-        r"[^\w\s-]",
-        "",
-        name,
-    )
-
-    name = re.sub(
-        r"[\s-]+",
-        "_",
-        name,
-    )
-
+    name = re.sub(r"[^\w\s-]", "", name)
+    name = re.sub(r"[\s-]+", "_", name)
     name = name.strip("_")
 
     return name or "Generated_ML_Project"
 
 
 # ============================================================
-# PROJECT GENERATOR
+# PIPELINE CONFIGURATION EXTRACTION
 # ============================================================
 
-def create_project(project: dict, recommendation: dict) -> bool:
-    """
-    Generate a complete standalone machine learning project.
+def extract_pipeline_configuration(pipeline):
+    """Extract and validate project configuration."""
 
-    This function does not launch Streamlit.
-    It only creates the generated project's files.
-    """
-
-    if not isinstance(project, dict):
-
-        console.print(
-            "[bold red]Invalid project information.[/bold red]"
+    if not isinstance(pipeline, dict):
+        raise ValueError(
+            "Pipeline configuration must be a dictionary. "
+            f"Received: {type(pipeline).__name__}"
         )
 
-        return False
+    project = pipeline.get("project") or {}
+    generation = pipeline.get("generation") or {}
+    validation = pipeline.get("validation") or {}
 
-    if not isinstance(recommendation, dict):
-
-        console.print(
-            "[bold red]Invalid recommendation information.[/bold red]"
+    if pipeline.get("errors"):
+        raise ValueError(
+            "Pipeline contains errors: "
+            + "; ".join(map(str, pipeline["errors"]))
         )
 
-        return False
+    if generation.get("generator_ready") is False:
+        raise ValueError(
+            "Pipeline is not marked as ready for project generation."
+        )
 
-    # --------------------------------------------------------
-    # Read project information
-    # --------------------------------------------------------
-
-    project_name = (
-        project.get("project_name")
-        or project.get("name")
-        or project.get("project")
-        or "Generated_ML_Project"
-    )
-
-    project_name = safe_project_name(project_name)
+    if validation.get("is_valid") is False:
+        raise ValueError(
+            "Pipeline validation failed."
+        )
 
     domain = str(
         project.get("domain")
-        or project.get("type")
+        or pipeline.get("domain")
         or "ml"
-    ).lower().strip()
+    ).lower()
 
     task = str(
         project.get("task")
-        or project.get("problem_type")
-        or "regression"
-    ).lower().strip()
-
-    output_location = (
-        project.get("output_path")
-        or project.get("output_location")
-        or project.get("location")
-        or "."
-    )
-
-    description = str(
-        project.get("description")
-        or project.get("project_description")
+        or pipeline.get("task")
         or ""
-    )
+    ).lower()
 
-    # --------------------------------------------------------
-    # Validate domain and task
-    # --------------------------------------------------------
+    supported_tasks = {
+        "ml": {"classification", "regression"},
+    }
 
-    if domain not in ("ml", "machine_learning"):
-
-        console.print(
-            f"[bold red]Unsupported domain: {domain}[/bold red]"
+    if task not in supported_tasks.get(domain, set()):
+        raise ValueError(
+            f"Generation for '{domain}/{task}' is not implemented."
         )
 
-        return False
+    # Gather model configuration from all known locations.
+    model_sources = [
+        pipeline.get("models"),
+        pipeline.get("algorithms"),
+        pipeline.get("recommendation"),
+        pipeline.get("model_selection"),
+    ]
 
-    domain = "ml"
+    stages = pipeline.get("stages") or {}
 
-    if task not in ("regression", "classification"):
+    if isinstance(stages, dict):
+        model_training = stages.get("model_training")
 
-        console.print(
-            f"[bold red]Unsupported task: {task}[/bold red]"
-        )
+        if model_training is not None:
+            model_sources.append(model_training)
 
-        return False
+    algorithms = []
 
-    # --------------------------------------------------------
-    # Read algorithm recommendations
-    # --------------------------------------------------------
-
-    if recommendation.get("success") is False:
-
-        console.print(
-            "[bold red]Algorithm recommendation failed.[/bold red]"
-        )
-
-        return False
-
-    raw_algorithms = (
-        recommendation.get("algorithms")
-        or recommendation.get("recommended_algorithms")
-        or recommendation.get("models")
-        or []
-    )
-
-    algorithms = normalize_algorithms(
-        raw_algorithms,
-        domain,
-        task,
-    )
+    for source in model_sources:
+        for model_id in normalize_algorithms(source):
+            if model_id not in algorithms:
+                algorithms.append(model_id)
 
     if not algorithms:
+        diagnostic = {
+            "pipeline_keys": list(pipeline.keys()),
+            "models_type": type(pipeline.get("models")).__name__,
+            "models_value": repr(pipeline.get("models"))[:1500],
+            "stages_type": type(pipeline.get("stages")).__name__,
+        }
 
-        if task == "regression":
+        console.print(
+            "\n[bold yellow]Pipeline model diagnostic:[/bold yellow]"
+        )
+        console.print_json(data=diagnostic)
 
-            algorithms = [
-                "linear_regression",
-                "decision_tree",
-                "random_forest",
-                "support_vector_regression",
-                "knn",
-            ]
-
-        else:
-
-            algorithms = [
-                "logistic_regression",
-                "decision_tree",
-                "random_forest",
-                "support_vector_classifier",
-                "knn",
-            ]
-
-    console.print(
-        f"[cyan]Final algorithms:[/cyan] {algorithms}"
-    )
-
-    # --------------------------------------------------------
-    # Dataset validation
-    # --------------------------------------------------------
-
-    source_dataset = (
-        recommendation.get("dataset_path")
-        or recommendation.get("dataset")
-        or project.get("dataset_path")
-        or project.get("dataset")
-    )
-
-    if isinstance(source_dataset, dict):
-
-        source_dataset = (
-            source_dataset.get("path")
-            or source_dataset.get("file_path")
+        raise ValueError(
+            "No supported model IDs were found in the pipeline. "
+            "Check the diagnostic output above."
         )
 
-    if source_dataset:
+    # Filter models according to the task.
+    if task == "classification":
+        algorithms = [
+            model for model in algorithms
+            if model not in {
+                "linear_regression",
+                "support_vector_regression",
+            }
+        ]
 
-        source_dataset = Path(
-            str(source_dataset).strip().strip('"')
-        ).expanduser()
+    elif task == "regression":
+        algorithms = [
+            model for model in algorithms
+            if model not in {
+                "logistic_regression",
+                "support_vector_machine",
+                "support_vector_classifier",
+            }
+        ]
 
-        if not source_dataset.exists():
+    if not algorithms:
+        raise ValueError(
+            "No models are compatible with the selected task."
+        )
 
-            console.print(
-                "[bold red]Dataset file does not exist:[/bold red]"
-            )
+    project_name = (
+        project.get("name")
+        or project.get("project_name")
+        or pipeline.get("project_name")
+        or "Generated_ML_Project"
+    )
 
-            console.print(str(source_dataset))
+    return {
+        "domain": domain,
+        "task": task,
+        "algorithms": algorithms,
+        "project_name": project_name,
+    }
 
-            return False
+
+# ============================================================
+# PROJECT GENERATOR
+# ============================================================
+
+def create_project(project: dict, pipeline: dict) -> bool:
+    """Generate a standalone project from PipelineBuilder output."""
+
+    if not isinstance(project, dict):
+        console.print("[red]Invalid project information.[/red]")
+        return False
+
+    try:
+        config = extract_pipeline_configuration(pipeline)
+
+    except (ValueError, TypeError) as error:
+        console.print(
+            f"\n[bold red]Generation blocked:[/bold red] {error}"
+        )
+        return False
+
+    project_name = safe_project_name(
+        project.get("name") or config["project_name"]
+    )
+
+    project_location = Path(
+        project.get("path", ".")
+    ).expanduser().resolve()
+
+    destination = project_location / project_name
+
+    if destination.exists():
+        console.print(
+            f"[bold red]Project already exists:[/bold red] {destination}"
+        )
+        return False
+
+    dataset_info = pipeline.get("dataset") or {}
+
+    dataset_path = (
+        dataset_info.get("path")
+        or dataset_info.get("dataset_path")
+        or project.get("dataset_path")
+    )
+
+    source_dataset = None
+
+    if dataset_path:
+        source_dataset = Path(dataset_path).expanduser().resolve()
 
         if not source_dataset.is_file():
-
-            console.print(
-                "[bold red]Dataset path is not a file.[/bold red]"
-            )
-
+            console.print("[red]Dataset file does not exist.[/red]")
             return False
 
         if source_dataset.suffix.lower() != ".csv":
-
             console.print(
-                "[bold red]Only CSV datasets are supported.[/bold red]"
+                "[red]The generated application currently supports CSV datasets only.[/red]"
             )
-
             return False
-
-    # --------------------------------------------------------
-    # Resolve output directory
-    # --------------------------------------------------------
-
-    try:
-
-        output_directory = Path(
-            str(output_location)
-        ).expanduser().resolve()
-
-        output_directory.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-    except Exception as error:
-
-        console.print(
-            f"[bold red]Invalid output location: {error}[/bold red]"
-        )
-
-        return False
-
-    destination = output_directory / project_name
-
-    if destination.exists():
-
-        console.print()
-
-        console.print(
-            "[bold red]A project with this name already exists.[/bold red]"
-        )
-
-        console.print(
-            f"[yellow]Location: {destination}[/yellow]"
-        )
-
-        console.print(
-            "Choose another project name or output location."
-        )
-
-        return False
-
-    # --------------------------------------------------------
-    # Generate application source code
-    # --------------------------------------------------------
 
     app_content = (
         APP_TEMPLATE
-        .replace("__DOMAIN__", json.dumps(domain))
-        .replace("__TASK__", json.dumps(task))
-        .replace(
-            "__MODEL_IDS__",
-            json.dumps(algorithms),
-        )
+        .replace("__PROJECT_NAME__", repr(project_name))
+        .replace("__TASK__", repr(config["task"]))
+        .replace("__MODEL_IDS__", json.dumps(config["algorithms"]))
     )
 
-    # --------------------------------------------------------
-    # Create project directory and files
-    # --------------------------------------------------------
-
-    directory_created = False
+    created = False
 
     try:
+        destination.mkdir(parents=True, exist_ok=False)
+        created = True
 
-        destination.mkdir(
-            parents=True,
-            exist_ok=False,
-        )
+        (destination / "data").mkdir()
+        (destination / "artifacts").mkdir()
 
-        directory_created = True
-
-        # Dataset
         if source_dataset:
-
-            data_directory = destination / "data"
-
-            data_directory.mkdir(
-                parents=True,
-                exist_ok=True,
-            )
-
             shutil.copy2(
                 source_dataset,
-                data_directory / "dataset.csv",
+                destination / "data" / "dataset.csv",
             )
 
-        # Application entry point
-        generated_app = destination / "app.py"
-
-        generated_app.write_text(
+        (destination / "app.py").write_text(
             textwrap.dedent(app_content).lstrip(),
             encoding="utf-8",
         )
 
-        # Requirements
         (destination / "requirements.txt").write_text(
             REQUIREMENTS,
             encoding="utf-8",
         )
 
-        # README
-        if source_dataset:
-
-            dataset_description = (
-                "The supplied dataset is available at "
-                "`data/dataset.csv`."
-            )
-
-        else:
-
-            dataset_description = (
-                "Upload your CSV dataset through the "
-                "Streamlit application."
-            )
-
         readme = f"""# {project_name}
 
-Generated automatically by ArchForge.
+Generated by ArchForge.
 
-## Project Description
+## Project configuration
 
-{description or "Machine learning project generated using ArchForge."}
-
-## Project Configuration
-
-- Domain: {domain}
-- Task: {task}
-- Algorithms: {", ".join(algorithms)}
+- Domain: {config['domain']}
+- Task: {config['task']}
+- Algorithms: {', '.join(config['algorithms'])}
 
 ## Dataset
 
-{dataset_description}
+{"The supplied dataset is available at `data/dataset.csv`." if source_dataset else "Upload a CSV dataset through the application."}
 
-## Project Structure
+## Installation
+
+Create and activate a virtual environment:
+
+```bash
+python -m venv venv
+```
+
+Install dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+## Run the application
+
+```bash
+python app.py
+```
+
+The generated application starts locally at:
+
+http://localhost:8501
+
+## Project structure
 
 ```text
 {project_name}/
@@ -1333,38 +1078,23 @@ Generated automatically by ArchForge.
 ├── data/
 │   └── dataset.csv
 └── artifacts/
-    └── best_model.pkl
+    ├── best_model.joblib
+    └── model_comparison.csv
 ```
-
-## Installation
-
-Install the required dependencies:
-
-```bash
-pip install -r requirements.txt
-```
-
-## Run the Application
-
-```bash
-python app.py
-```
-
-The application will launch locally using Streamlit at:
-
-http://localhost:8501
 
 ## Features
 
 - CSV dataset upload
-- Dataset overview
-- Missing-value handling
+- Target and feature selection
 - Numeric and categorical preprocessing
-- Multiple machine learning algorithms
+- Multiple model training
+- Cross-validation on training data
 - Model comparison
-- Model evaluation
-- Best model saving
-- Prediction using the trained model
+- Model persistence
+- Prediction using the saved pipeline
+
+Preprocessing is fitted within the training pipeline to avoid fitting
+transformations on the held-out test data.
 """
 
         (destination / "README.md").write_text(
@@ -1372,77 +1102,40 @@ http://localhost:8501
             encoding="utf-8",
         )
 
-        # Create artifacts directory
-        (destination / "artifacts").mkdir(
-            exist_ok=True,
-        )
-
-        # ----------------------------------------------------
-        # Success message
-        # ----------------------------------------------------
-
         console.print()
-
         console.print(
-            "[bold green]Project created successfully![/bold green]"
+            "[bold green]Description-Based project created successfully![/bold green]"
         )
-
+        console.print(f"[cyan]Project:[/cyan] {project_name}")
+        console.print(f"[cyan]Location:[/cyan] {destination}")
         console.print(
-            f"[cyan]Project name:[/cyan] {project_name}"
-        )
-
-        console.print(
-            f"[cyan]Project location:[/cyan] {destination}"
+            f"[cyan]Algorithms:[/cyan] {', '.join(config['algorithms'])}"
         )
 
         console.print()
-
-        console.print(
-            "[bold]To run your generated application:[/bold]"
-        )
-
-        console.print(
-            f'cd "{destination}"'
-        )
-
-        console.print(
-            "pip install -r requirements.txt"
-        )
-
-        console.print(
-            "python app.py"
-        )
+        console.print("[bold]To run the generated application:[/bold]")
+        console.print(f'cd "{destination}"')
+        console.print("pip install -r requirements.txt")
+        console.print("python app.py")
 
         return True
 
     except Exception as error:
 
-        console.print()
+        if created and destination.exists():
+            shutil.rmtree(destination, ignore_errors=True)
 
         console.print(
-            f"[bold red]Project generation failed:[/bold red] {error}"
+            f"\n[bold red]Project generation failed:[/bold red] {error}"
         )
-
-        if directory_created and destination.exists():
-
-            shutil.rmtree(
-                destination,
-                ignore_errors=True,
-            )
-
         return False
 
 
 # ============================================================
-# DESCRIPTION MODE COMPATIBILITY
+# COMPATIBILITY ENTRY POINT
 # ============================================================
 
-def create_description_project(project, recommendation):
-    """
-    Compatibility function for the root ArchForge application.
-    """
+def create_description_project(project, pipeline):
+    """Compatibility entry point for the root ArchForge application."""
 
-    return create_project(
-        project,
-        recommendation,
-    )
+    return create_project(project, pipeline)
